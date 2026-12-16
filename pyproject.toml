@@ -1,0 +1,19 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "arb-scanner"
+version = "0.1.0"
+description = "Rust market-data, risk, execution, and accounting core with Python strategy bindings"
+requires-python = ">=3.10"
+dependencies = [
+    "PyYAML>=6.0",
+]
+
+[tool.maturin]
+features = ["extension-module"]
+module-name = "arb_scanner"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]

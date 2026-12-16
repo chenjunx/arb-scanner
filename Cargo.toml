@@ -3,6 +3,18 @@ name = "arb-scanner"
 version = "0.1.0"
 edition = "2024"
 
+[lib]
+name = "arb_scanner"
+crate-type = ["rlib", "cdylib"]
+
+[[bin]]
+name = "arb-scanner"
+path = "src/main.rs"
+
+[features]
+python = ["dep:pyo3"]
+extension-module = ["python", "pyo3/extension-module"]
+
 [dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "net", "io-util", "signal"] }
 anyhow = "1"
@@ -27,6 +39,7 @@ tokio-stream = { version = "0.1", features = ["sync"] }
 flate2 = "1"
 crc32fast = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+pyo3 = { version = "0.24", optional = true }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "test-util", "net", "io-util"] }

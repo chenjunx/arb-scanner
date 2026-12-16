@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
@@ -5,12 +7,15 @@ use async_trait::async_trait;
 use rust_decimal::Decimal;
 use serde::Deserialize;
 
+use crate::market_data::now_ms;
+use crate::market_data::orderbook::OrderBookLevels;
 use crate::types::{Symbol, Venue};
 
 use super::types::{
-    FundingRateRecord, MarketPrecision, PerpContractSpec, PredictedFundingRate, QtyPrecision, TradingFee,
+    FundingRateRecord, MarketPrecision, PerpContractSpec, PerpMarketSnapshot, PredictedFundingRate, QtyPrecision,
+    TradingFee,
 };
-use super::{ExchangeInfoProvider, FundingRateProvider};
+use super::{ExchangeInfoProvider, FundingRateProvider, PerpMarketProvider};
 
 const HOST: &str = "https://www.okx.com";
 
@@ -26,7 +31,7 @@ pub struct OkxExchangeInfoProvider {
 
 impl OkxExchangeInfoProvider {
     pub fn new(venue: Venue, proxy: Option<&str>) -> anyhow::Result<Self> {
-        let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(10));
+        let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(30));
         if let Some(proxy) = proxy {
             builder = builder.proxy(reqwest::Proxy::all(format!("http://{proxy}")).context("invalid proxy address")?);
         }
@@ -39,11 +44,14 @@ impl OkxExchangeInfoProvider {
         let resp = self
             .http
             .get(format!("{HOST}{path}"))
+            .header(reqwest::header::ACCEPT_ENCODING, "gzip")
             .query(query)
             .send()
             .await
             .with_context(|| format!("okx request {path} failed"))?;
-        resp.text().await.context("failed to read okx response body")
+        super::read_http_text(resp)
+            .await
+            .context("failed to read okx response body")
     }
 }
 
@@ -58,7 +66,7 @@ impl ExchangeInfoProvider for OkxExchangeInfoProvider {
     }
 
     async fn perpetual_trading_fee(&self, _symbol: &Symbol) -> anyhow::Result<TradingFee> {
-        anyhow::bail!("okx perpetual trading fee is not supported yet")
+        Ok(default_okx_perp_fee())
     }
 
     async fn usdt_spot_symbols(&self) -> anyhow::Result<Vec<Symbol>> {
@@ -140,6 +148,43 @@ impl FundingRateProvider for OkxExchangeInfoProvider {
     async fn predicted_funding_rates(&self) -> anyhow::Result<Vec<PredictedFundingRate>> {
         let text = self.public_get("/api/v5/public/funding-rate", &[("instId", "ANY".to_string())]).await?;
         parse_predicted_funding_rates(&text)
+    }
+}
+
+/// OKX USDT 永续 VIP0 公开标准费率：Maker 0.02% (2 bps)，Taker 0.05% (5 bps)。
+fn default_okx_perp_fee() -> TradingFee {
+    TradingFee {
+        maker_bps: Decimal::from(2),
+        taker_bps: Decimal::from(5),
+    }
+}
+
+#[async_trait]
+impl PerpMarketProvider for OkxExchangeInfoProvider {
+    fn venue(&self) -> Venue {
+        self.venue.clone()
+    }
+
+    async fn perpetual_market_snapshots(&self) -> anyhow::Result<Vec<PerpMarketSnapshot>> {
+        let swap_q = [("instType", "SWAP".to_string())];
+        let idx_q = [("quoteCcy", "USDT".to_string())];
+        let (inst_text, mark_text, idx_text, ticker_text) = tokio::try_join!(
+            self.public_get("/api/v5/public/instruments", &swap_q),
+            self.public_get("/api/v5/public/mark-price", &swap_q),
+            self.public_get("/api/v5/market/index-tickers", &idx_q),
+            self.public_get("/api/v5/market/tickers", &swap_q),
+        )?;
+        parse_perpetual_market_snapshots(&inst_text, &mark_text, &idx_text, &ticker_text)
+    }
+
+    async fn fetch_perp_order_book(&self, symbol: &Symbol, limit: usize) -> anyhow::Result<OrderBookLevels> {
+        let sz = limit.clamp(1, 400);
+        let query = [
+            ("instId", okx_swap_inst_id(symbol)),
+            ("sz", sz.to_string()),
+        ];
+        let text = self.public_get("/api/v5/market/books", &query).await?;
+        parse_perp_order_book(&text, sz, now_ms())
     }
 }
 
@@ -323,6 +368,159 @@ fn parse_perp_contract_spec(text: &str, symbol: &Symbol) -> anyhow::Result<PerpC
     Ok(PerpContractSpec { price_unit: Decimal::ONE, qty_unit })
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MarkPriceEntry {
+    inst_id: String,
+    #[serde(default)]
+    mark_px: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct IndexTickerEntry {
+    inst_id: String,
+    #[serde(default)]
+    idx_px: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SwapTickerEntry {
+    inst_id: String,
+    #[serde(default)]
+    last: String,
+    #[serde(default)]
+    vol_ccy24h: String,
+}
+
+fn parse_perpetual_market_snapshots(
+    inst_text: &str,
+    mark_text: &str,
+    idx_text: &str,
+    ticker_text: &str,
+) -> anyhow::Result<Vec<PerpMarketSnapshot>> {
+    let instruments: Vec<InstrumentEntry> = parse_okx_data(inst_text, "instruments")?;
+    let marks: Vec<MarkPriceEntry> = parse_okx_data(mark_text, "mark-price")?;
+    let indices: Vec<IndexTickerEntry> = parse_okx_data(idx_text, "index-tickers")?;
+    let tickers: Vec<SwapTickerEntry> = parse_okx_data(ticker_text, "tickers")?;
+
+    let mark_map: HashMap<String, Decimal> = marks
+        .into_iter()
+        .filter_map(|m| Some((m.inst_id.to_ascii_uppercase(), opt_decimal(&m.mark_px).filter(|v| *v > Decimal::ZERO)?)))
+        .collect();
+    let idx_map: HashMap<String, Decimal> = indices
+        .into_iter()
+        .filter_map(|i| Some((i.inst_id.to_ascii_uppercase(), opt_decimal(&i.idx_px).filter(|v| *v > Decimal::ZERO)?)))
+        .collect();
+    let vol_map: HashMap<String, Decimal> = tickers
+        .into_iter()
+        .filter_map(|t| {
+            let last = opt_decimal(&t.last).filter(|v| *v > Decimal::ZERO)?;
+            let base_vol = opt_decimal(&t.vol_ccy24h)?;
+            Some((t.inst_id.to_ascii_uppercase(), base_vol * last))
+        })
+        .collect();
+
+    let fee = default_okx_perp_fee();
+    let mut out = Vec::new();
+    for inst in instruments {
+        if inst.ct_type != "linear" || inst.settle_ccy != "USDT" {
+            continue;
+        }
+        let Some(symbol) = parse_okx_swap_inst_id(&inst.inst_id).filter(|s| s.quote.as_ref() == "USDT") else {
+            continue;
+        };
+        if !inst.ct_val_ccy.is_empty() && !inst.ct_val_ccy.eq_ignore_ascii_case(&symbol.base) {
+            continue;
+        }
+        let Some(qty_unit) = inst.coins_per_contract() else {
+            continue;
+        };
+        let Some(qty_step) = opt_decimal(&inst.lot_sz).filter(|v| *v > Decimal::ZERO) else {
+            continue;
+        };
+        let min_qty = opt_decimal(&inst.min_sz).unwrap_or(qty_step).max(qty_step);
+        let price_tick = opt_decimal(&inst.tick_sz).unwrap_or(Decimal::ZERO);
+        let qty_precision = QtyPrecision { qty_step, min_qty };
+        let precision = MarketPrecision {
+            symbol: symbol.clone(),
+            market: qty_precision,
+            limit: qty_precision,
+            price_tick,
+        };
+
+        let inst_key = inst.inst_id.to_ascii_uppercase();
+        let idx_key = format!("{}-{}", symbol.base, symbol.quote).to_ascii_uppercase();
+        let Some(&mark_price) = mark_map.get(&inst_key) else {
+            continue;
+        };
+        let Some(&index_price) = idx_map.get(&idx_key) else {
+            continue;
+        };
+        let quote_volume_24h = vol_map.get(&inst_key).copied().unwrap_or(Decimal::ZERO);
+        let min_notional_usdt = min_qty * qty_unit * mark_price;
+        let is_trading = inst.state.is_empty() || inst.state == "live";
+        out.push(PerpMarketSnapshot {
+            symbol,
+            mark_price,
+            index_price,
+            quote_volume_24h,
+            is_trading,
+            min_notional_usdt,
+            precision,
+            spec: PerpContractSpec { price_unit: Decimal::ONE, qty_unit },
+            fee,
+        });
+    }
+    Ok(out)
+}
+
+#[derive(Debug, Deserialize)]
+struct OkxBookEntry {
+    #[serde(default)]
+    asks: Vec<Vec<String>>,
+    #[serde(default)]
+    bids: Vec<Vec<String>>,
+    #[serde(default)]
+    ts: String,
+}
+
+fn parse_perp_order_book(text: &str, limit: usize, fallback_ts_ms: u64) -> anyhow::Result<OrderBookLevels> {
+    let entries: Vec<OkxBookEntry> = parse_okx_data(text, "books")?;
+    let entry = entries.into_iter().next().context("okx books response has empty data")?;
+    let mut bids: Vec<(Decimal, Decimal)> = entry
+        .bids
+        .into_iter()
+        .filter_map(|row| {
+            let px = opt_decimal(row.first()?).filter(|v| *v > Decimal::ZERO)?;
+            let qty = opt_decimal(row.get(1)?).filter(|v| *v > Decimal::ZERO)?;
+            Some((px, qty))
+        })
+        .collect();
+    bids.sort_by(|a, b| b.0.cmp(&a.0));
+    bids.truncate(limit);
+
+    let mut asks: Vec<(Decimal, Decimal)> = entry
+        .asks
+        .into_iter()
+        .filter_map(|row| {
+            let px = opt_decimal(row.first()?).filter(|v| *v > Decimal::ZERO)?;
+            let qty = opt_decimal(row.get(1)?).filter(|v| *v > Decimal::ZERO)?;
+            Some((px, qty))
+        })
+        .collect();
+    asks.sort_by(|a, b| a.0.cmp(&b.0));
+    asks.truncate(limit);
+
+    let ts_ms = entry.ts.parse::<u64>().ok().filter(|&t| t > 0).unwrap_or(fallback_ts_ms);
+    Ok(OrderBookLevels {
+        bids: Arc::new(bids),
+        asks: Arc::new(asks),
+        ts_ms,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -401,5 +599,36 @@ mod tests {
         let err = parse_perpetual_market_precisions(r#"{"code":"51001","msg":"Instrument ID does not exist","data":[]}"#)
             .unwrap_err();
         assert!(err.to_string().contains("51001"));
+    }
+
+    #[test]
+    fn parses_okx_market_snapshots_and_books() {
+        let marks = r#"{"code":"0","msg":"","data":[
+            {"instId":"PEPE-USDT-SWAP","markPx":"0.0000125"}
+        ]}"#;
+        let idx = r#"{"code":"0","msg":"","data":[
+            {"instId":"PEPE-USDT","idxPx":"0.00001248"}
+        ]}"#;
+        let tickers = r#"{"code":"0","msg":"","data":[
+            {"instId":"PEPE-USDT-SWAP","last":"0.0000125","volCcy24h":"80000000000"}
+        ]}"#;
+        let snaps = parse_perpetual_market_snapshots(INSTRUMENTS, marks, idx, tickers).unwrap();
+        assert_eq!(snaps.len(), 1);
+        let s = &snaps[0];
+        assert_eq!(s.symbol, Symbol::new("PEPE", "USDT"));
+        assert!(s.is_trading);
+        assert_eq!(s.quote_volume_24h, d("1000000"));
+        assert_eq!(s.spec.qty_unit, Decimal::from(10_000_000));
+        assert_eq!(s.min_notional_usdt, d("125"));
+
+        let books = r#"{"code":"0","msg":"","data":[{
+            "asks":[["0.0000126","5","0","2"]],
+            "bids":[["0.0000124","8","0","3"]],
+            "ts":"1700000000999"
+        }]}"#;
+        let book = parse_perp_order_book(books, 20, 0).unwrap();
+        assert_eq!(book.ts_ms, 1_700_000_000_999);
+        assert_eq!(book.bids.as_ref(), &vec![(d("0.0000124"), d("8"))]);
+        assert_eq!(book.asks.as_ref(), &vec![(d("0.0000126"), d("5"))]);
     }
 }

@@ -24,7 +24,7 @@ pub fn init_logging() {
             Err(e) => eprintln!("无法初始化滚动日志，回退到 stderr: {e}"),
         }
     }
-    builder.init();
+    let _ = builder.try_init();
 }
 
 struct DailyFileWriter {

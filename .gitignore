@@ -4,3 +4,11 @@ config.local.toml
 .claude/
 cross_funding_pairs.csv
 research/
+.venv/
+.pytest_cache/
+__pycache__/
+*.pyc
+*.whl
+.idea/
+*.stackdump
+

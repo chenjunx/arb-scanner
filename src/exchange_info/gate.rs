@@ -1,14 +1,20 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use anyhow::Context;
 use async_trait::async_trait;
 use rust_decimal::Decimal;
 use serde::Deserialize;
 
+use crate::market_data::now_ms;
+use crate::market_data::orderbook::OrderBookLevels;
 use crate::types::{Symbol, Venue};
 
 use super::types::{
-    FundingRateRecord, MarketPrecision, PerpContractSpec, PredictedFundingRate, QtyPrecision, TradingFee,
+    FundingRateRecord, MarketPrecision, PerpContractSpec, PerpMarketSnapshot, PredictedFundingRate, QtyPrecision,
+    TradingFee,
 };
-use super::{ExchangeInfoProvider, FundingRateProvider};
+use super::{ExchangeInfoProvider, FundingRateProvider, PerpMarketProvider};
 
 const HOST: &str = "https://api.gateio.ws";
 const API_PREFIX: &str = "/api/v4";
@@ -44,6 +50,10 @@ impl GateExchangeInfoProvider {
         Ok(Self { venue, api_key, api_secret, http })
     }
 
+    pub fn new_public(venue: Venue, proxy: Option<&str>) -> anyhow::Result<Self> {
+        Self::new(venue, String::new(), String::new(), proxy)
+    }
+
     pub fn from_env(venue: Venue, proxy: Option<&str>) -> anyhow::Result<Self> {
         let api_key = std::env::var("GATE_API_KEY").context("GATE_API_KEY not set")?;
         let api_secret = std::env::var("GATE_API_SECRET").context("GATE_API_SECRET not set")?;
@@ -76,8 +86,16 @@ impl GateExchangeInfoProvider {
             format!("{HOST}{API_PREFIX}{path}?{query_string}")
         };
         crate::ratelimit::throttle(HOST).await;
-        let resp = self.http.get(&url).send().await.context("gate exchange_info public request failed")?;
-        resp.text().await.context("failed to read gate exchange_info public response body")
+        let resp = self
+            .http
+            .get(&url)
+            .header(reqwest::header::ACCEPT_ENCODING, "gzip")
+            .send()
+            .await
+            .context("gate exchange_info public request failed")?;
+        super::read_http_text(resp)
+            .await
+            .context("failed to read gate exchange_info public response body")
     }
 }
 
@@ -95,8 +113,11 @@ impl ExchangeInfoProvider for GateExchangeInfoProvider {
         parse_trading_fee(&text)
     }
 
-    async fn perpetual_trading_fee(&self, _symbol: &Symbol) -> anyhow::Result<TradingFee> {
-        anyhow::bail!("gate perpetual trading fee is not supported yet")
+    async fn perpetual_trading_fee(&self, symbol: &Symbol) -> anyhow::Result<TradingFee> {
+        let text = self
+            .public_request(&format!("/futures/usdt/contracts/{}", gate_contract(symbol)), &[])
+            .await?;
+        parse_perp_contract_trading_fee(&text)
     }
 
     async fn usdt_spot_symbols(&self) -> anyhow::Result<Vec<Symbol>> {
@@ -195,13 +216,46 @@ impl FundingRateProvider for GateExchangeInfoProvider {
     }
 }
 
+/// Gate USDT 永续 VIP0 公开默认费率回退：Maker 0.02% (2 bps)，Taker 0.05% (5 bps)。
+fn default_gate_perp_fee() -> TradingFee {
+    TradingFee {
+        maker_bps: Decimal::from(2),
+        taker_bps: Decimal::from(5),
+    }
+}
+
+#[async_trait]
+impl PerpMarketProvider for GateExchangeInfoProvider {
+    fn venue(&self) -> Venue {
+        self.venue.clone()
+    }
+
+    async fn perpetual_market_snapshots(&self) -> anyhow::Result<Vec<PerpMarketSnapshot>> {
+        let (contracts_text, tickers_text) = tokio::try_join!(
+            self.public_request("/futures/usdt/contracts", &[]),
+            self.public_request("/futures/usdt/tickers", &[]),
+        )?;
+        parse_perpetual_market_snapshots(&contracts_text, &tickers_text)
+    }
+
+    async fn fetch_perp_order_book(&self, symbol: &Symbol, limit: usize) -> anyhow::Result<OrderBookLevels> {
+        let capped = limit.clamp(1, 100);
+        let query = vec![
+            ("contract".to_string(), gate_contract(symbol)),
+            ("limit".to_string(), capped.to_string()),
+        ];
+        let text = self.public_request("/futures/usdt/order_book", &query).await?;
+        parse_perp_order_book(&text, capped, now_ms())
+    }
+}
+
 /// Gate 永续合约名是 `BASE_QUOTE`(如 `BTC_USDT`)。
 fn gate_contract(symbol: &Symbol) -> String {
     format!("{}_{}", symbol.base, symbol.quote).to_ascii_uppercase()
 }
 
 fn build_http_client(proxy: Option<&str>) -> anyhow::Result<reqwest::Client> {
-    let mut builder = reqwest::Client::builder();
+    let mut builder = reqwest::Client::builder().timeout(std::time::Duration::from_secs(30));
     if let Some(proxy) = proxy {
         let proxy = reqwest::Proxy::all(format!("http://{proxy}")).context("invalid proxy address")?;
         builder = builder.proxy(proxy);
@@ -355,11 +409,21 @@ struct FuturesContractSpecEntry {
     #[serde(default)]
     status: Option<String>,
     #[serde(default)]
+    in_delisting: Option<bool>,
+    #[serde(default)]
+    mark_price: serde_json::Value,
+    #[serde(default)]
+    index_price: serde_json::Value,
+    #[serde(default)]
     quanto_multiplier: serde_json::Value,
     #[serde(default)]
     order_size_min: serde_json::Value,
     #[serde(default)]
     order_price_round: serde_json::Value,
+    #[serde(default)]
+    maker_fee_rate: serde_json::Value,
+    #[serde(default)]
+    taker_fee_rate: serde_json::Value,
 }
 
 /// 下单量单位是"张"，统一按整数张下单：步进 1、最少 1 张(`order_size_min`
@@ -400,6 +464,172 @@ fn parse_perp_contract_spec(text: &str) -> anyhow::Result<PerpContractSpec> {
         .filter(|m| *m > Decimal::ZERO)
         .with_context(|| format!("gate contract {} has no valid quanto_multiplier", contract.name))?;
     Ok(PerpContractSpec { price_unit: Decimal::ONE, qty_unit })
+}
+
+fn fee_from_gate_contract(contract: &FuturesContractSpecEntry) -> TradingFee {
+    let bps = Decimal::from(10_000);
+    let default_fee = default_gate_perp_fee();
+    TradingFee {
+        maker_bps: json_decimal(&contract.maker_fee_rate)
+            .map(|r| r * bps)
+            .unwrap_or(default_fee.maker_bps),
+        taker_bps: json_decimal(&contract.taker_fee_rate)
+            .map(|r| r * bps)
+            .unwrap_or(default_fee.taker_bps),
+    }
+}
+
+fn parse_perp_contract_trading_fee(text: &str) -> anyhow::Result<TradingFee> {
+    if let Ok(err) = serde_json::from_str::<GateErrorResponse>(text) {
+        anyhow::bail!("gate error {}: {}", err.label, err.message);
+    }
+    let contract: FuturesContractSpecEntry =
+        serde_json::from_str(text).with_context(|| format!("failed to parse gate futures contract response: {text}"))?;
+    Ok(fee_from_gate_contract(&contract))
+}
+
+#[derive(Debug, Deserialize)]
+struct GateFuturesTickerEntry {
+    contract: String,
+    #[serde(default)]
+    volume_24h_quote: serde_json::Value,
+}
+
+fn parse_perpetual_market_snapshots(
+    contracts_text: &str,
+    tickers_text: &str,
+) -> anyhow::Result<Vec<PerpMarketSnapshot>> {
+    if let Ok(err) = serde_json::from_str::<GateErrorResponse>(contracts_text) {
+        anyhow::bail!("gate contracts error {}: {}", err.label, err.message);
+    }
+    if let Ok(err) = serde_json::from_str::<GateErrorResponse>(tickers_text) {
+        anyhow::bail!("gate tickers error {}: {}", err.label, err.message);
+    }
+    let contracts: Vec<FuturesContractSpecEntry> = serde_json::from_str(contracts_text)
+        .with_context(|| format!("failed to parse gate futures contracts response: {contracts_text}"))?;
+    let tickers: Vec<GateFuturesTickerEntry> = serde_json::from_str(tickers_text)
+        .with_context(|| format!("failed to parse gate futures tickers response: {tickers_text}"))?;
+
+    let vol_map: HashMap<String, Decimal> = tickers
+        .into_iter()
+        .filter_map(|t| Some((t.contract.to_ascii_uppercase(), json_decimal(&t.volume_24h_quote)?)))
+        .collect();
+
+    let mut out = Vec::new();
+    for c in contracts {
+        let Some((base, quote)) = c.name.split_once('_') else {
+            continue;
+        };
+        if !quote.eq_ignore_ascii_case("USDT") || base.is_empty() {
+            continue;
+        }
+        let Some(qty_unit) = json_decimal(&c.quanto_multiplier).filter(|m| *m > Decimal::ZERO) else {
+            continue;
+        };
+        let Some(mark_price) = json_decimal(&c.mark_price).filter(|p| *p > Decimal::ZERO) else {
+            continue;
+        };
+        let Some(index_price) = json_decimal(&c.index_price).filter(|p| *p > Decimal::ZERO) else {
+            continue;
+        };
+        let symbol = Symbol::new(base, "USDT");
+        let min_qty = json_decimal(&c.order_size_min)
+            .unwrap_or(Decimal::ONE)
+            .max(Decimal::ONE)
+            .ceil();
+        let price_tick = json_decimal(&c.order_price_round).unwrap_or(Decimal::ZERO);
+        let qty_precision = QtyPrecision {
+            qty_step: Decimal::ONE,
+            min_qty,
+        };
+        let precision = MarketPrecision {
+            symbol: symbol.clone(),
+            market: qty_precision,
+            limit: qty_precision,
+            price_tick,
+        };
+        let is_trading = !c.in_delisting.unwrap_or(false) && c.status.as_deref().is_none_or(|s| s == "trading");
+        let quote_volume_24h = vol_map
+            .get(&c.name.to_ascii_uppercase())
+            .copied()
+            .unwrap_or(Decimal::ZERO);
+        let min_notional_usdt = (min_qty * qty_unit * mark_price).max(Decimal::ONE);
+        let fee = fee_from_gate_contract(&c);
+        out.push(PerpMarketSnapshot {
+            symbol,
+            mark_price,
+            index_price,
+            quote_volume_24h,
+            is_trading,
+            min_notional_usdt,
+            precision,
+            spec: PerpContractSpec {
+                price_unit: Decimal::ONE,
+                qty_unit,
+            },
+            fee,
+        });
+    }
+    Ok(out)
+}
+
+#[derive(Debug, Deserialize)]
+struct GateOrderBookLevel {
+    p: serde_json::Value,
+    s: serde_json::Value,
+}
+
+#[derive(Debug, Deserialize)]
+struct GateOrderBookResponse {
+    #[serde(default)]
+    current: Option<f64>,
+    #[serde(default)]
+    asks: Vec<GateOrderBookLevel>,
+    #[serde(default)]
+    bids: Vec<GateOrderBookLevel>,
+}
+
+fn parse_perp_order_book(text: &str, limit: usize, fallback_ts_ms: u64) -> anyhow::Result<OrderBookLevels> {
+    if let Ok(err) = serde_json::from_str::<GateErrorResponse>(text) {
+        anyhow::bail!("gate order_book error {}: {}", err.label, err.message);
+    }
+    let resp: GateOrderBookResponse =
+        serde_json::from_str(text).with_context(|| format!("failed to parse gate futures order_book: {text}"))?;
+
+    let mut bids: Vec<(Decimal, Decimal)> = resp
+        .bids
+        .into_iter()
+        .filter_map(|l| {
+            let px = json_decimal(&l.p).filter(|v| *v > Decimal::ZERO)?;
+            let qty = json_decimal(&l.s).filter(|v| *v > Decimal::ZERO)?;
+            Some((px, qty))
+        })
+        .collect();
+    bids.sort_by(|a, b| b.0.cmp(&a.0));
+    bids.truncate(limit);
+
+    let mut asks: Vec<(Decimal, Decimal)> = resp
+        .asks
+        .into_iter()
+        .filter_map(|l| {
+            let px = json_decimal(&l.p).filter(|v| *v > Decimal::ZERO)?;
+            let qty = json_decimal(&l.s).filter(|v| *v > Decimal::ZERO)?;
+            Some((px, qty))
+        })
+        .collect();
+    asks.sort_by(|a, b| a.0.cmp(&b.0));
+    asks.truncate(limit);
+
+    let ts_ms = resp
+        .current
+        .filter(|&c| c > 0.0)
+        .map(|c| (c * 1000.0) as u64)
+        .unwrap_or(fallback_ts_ms);
+    Ok(OrderBookLevels {
+        bids: Arc::new(bids),
+        asks: Arc::new(asks),
+        ts_ms,
+    })
 }
 
 /// 只保留 `status == "trading"` 的 `XXX_USDT` 合约；缺费率/结算时间/周期的条目
@@ -594,5 +824,27 @@ mod tests {
     fn parse_predicted_funding_rates_skips_entries_missing_funding_fields() {
         let text = r#"[{"name":"BTC_USDT","status":"trading","funding_rate":"0.000057"}]"#;
         assert!(parse_predicted_funding_rates(text).expect("should parse").is_empty());
+    }
+
+    #[test]
+    fn parses_gate_market_snapshots_fees_and_order_book() {
+        let contracts = r#"[
+            {"name":"PEPE_USDT","status":"trading","in_delisting":false,"mark_price":"0.0000125","index_price":"0.00001249","quanto_multiplier":"10000000","order_size_min":1,"order_price_round":"0.000000001","maker_fee_rate":"0.00015","taker_fee_rate":"0.0005"},
+            {"name":"DEAD_USDT","status":"trading","in_delisting":true,"mark_price":"1.0","index_price":"1.0","quanto_multiplier":"1","order_size_min":1}
+        ]"#;
+        let tickers = r#"[{"contract":"PEPE_USDT","volume_24h_quote":"2500000.5"}]"#;
+        let snaps = parse_perpetual_market_snapshots(contracts, tickers).unwrap();
+        assert_eq!(snaps.len(), 2);
+        assert!(snaps[0].is_trading);
+        assert!(!snaps[1].is_trading);
+        assert_eq!(snaps[0].fee.maker_bps, "1.5".parse::<Decimal>().unwrap());
+        assert_eq!(snaps[0].fee.taker_bps, Decimal::from(5));
+        assert_eq!(snaps[0].quote_volume_24h, "2500000.5".parse::<Decimal>().unwrap());
+
+        let ob = r#"{"current":1700000000.5,"asks":[{"p":"0.0000126","s":12}],"bids":[{"p":"0.0000124","s":20}]}"#;
+        let book = parse_perp_order_book(ob, 20, 0).unwrap();
+        assert_eq!(book.ts_ms, 1_700_000_000_500);
+        assert_eq!(book.bids[0], ("0.0000124".parse().unwrap(), Decimal::from(20)));
+        assert_eq!(book.asks[0], ("0.0000126".parse().unwrap(), Decimal::from(12)));
     }
 }

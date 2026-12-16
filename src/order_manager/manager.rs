@@ -377,6 +377,10 @@ impl OrderManager {
     pub fn all_orders(&self) -> Vec<Order> {
         self.order_store.all()
     }
+
+    pub fn position_manager(&self) -> &Arc<PositionManager> {
+        &self.position_manager
+    }
 }
 
 #[cfg(test)]

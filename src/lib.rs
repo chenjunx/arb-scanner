@@ -11,6 +11,8 @@ pub mod order_manager;
 pub mod portfolio;
 pub mod position;
 pub mod pricing;
+#[cfg(feature = "python")]
+pub mod py;
 pub mod ratelimit;
 pub mod report;
 pub mod scan;

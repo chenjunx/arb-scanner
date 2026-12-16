@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
@@ -6,13 +7,15 @@ use async_trait::async_trait;
 use rust_decimal::Decimal;
 use serde::Deserialize;
 
+use crate::market_data::orderbook::OrderBookLevels;
 use crate::types::{Symbol, Venue};
 
 use super::binance::binance_perp_contract_spec;
 use super::types::{
-    FundingRateRecord, MarketPrecision, PerpContractSpec, PredictedFundingRate, QtyPrecision, TradingFee,
+    FundingRateRecord, MarketPrecision, PerpContractSpec, PerpMarketSnapshot, PredictedFundingRate, QtyPrecision,
+    TradingFee,
 };
-use super::{ExchangeInfoProvider, FundingRateProvider};
+use super::{ExchangeInfoProvider, FundingRateProvider, PerpMarketProvider};
 
 const HOST: &str = "https://api.bitget.com";
 /// Bitget v2 合约接口里 USDT 本位永续的 `productType`。
@@ -31,7 +34,7 @@ pub struct BitgetExchangeInfoProvider {
 
 impl BitgetExchangeInfoProvider {
     pub fn new(venue: Venue, proxy: Option<&str>) -> anyhow::Result<Self> {
-        let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(10));
+        let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(30));
         if let Some(proxy) = proxy {
             builder = builder.proxy(reqwest::Proxy::all(format!("http://{proxy}")).context("invalid proxy address")?);
         }
@@ -44,11 +47,14 @@ impl BitgetExchangeInfoProvider {
         let resp = self
             .http
             .get(format!("{HOST}{path}"))
+            .header(reqwest::header::ACCEPT_ENCODING, "gzip")
             .query(query)
             .send()
             .await
             .with_context(|| format!("bitget request {path} failed"))?;
-        resp.text().await.context("failed to read bitget response body")
+        super::read_http_text(resp)
+            .await
+            .context("failed to read bitget response body")
     }
 }
 
@@ -62,8 +68,13 @@ impl ExchangeInfoProvider for BitgetExchangeInfoProvider {
         anyhow::bail!("bitget spot trading fee is not supported yet")
     }
 
-    async fn perpetual_trading_fee(&self, _symbol: &Symbol) -> anyhow::Result<TradingFee> {
-        anyhow::bail!("bitget perpetual trading fee is not supported yet")
+    async fn perpetual_trading_fee(&self, symbol: &Symbol) -> anyhow::Result<TradingFee> {
+        let query = [
+            ("productType", BITGET_USDT_FUTURES.to_string()),
+            ("symbol", bitget_symbol(symbol)),
+        ];
+        let text = self.public_get("/api/v2/mix/market/contracts", &query).await?;
+        parse_perp_contract_trading_fee(&text)
     }
 
     async fn usdt_spot_symbols(&self) -> anyhow::Result<Vec<Symbol>> {
@@ -145,6 +156,51 @@ impl FundingRateProvider for BitgetExchangeInfoProvider {
     }
 }
 
+/// Bitget USDT-M 永续 VIP0 公开标准费率回退：Maker 0.02% (2 bps)，Taker 0.06% (6 bps)。
+fn default_bitget_perp_fee() -> TradingFee {
+    TradingFee {
+        maker_bps: Decimal::from(2),
+        taker_bps: Decimal::from(6),
+    }
+}
+
+fn bitget_merge_depth_limit_param(limit: usize) -> &'static str {
+    match limit {
+        0..=1 => "1",
+        2..=5 => "5",
+        6..=15 => "15",
+        16..=50 => "50",
+        _ => "max",
+    }
+}
+
+#[async_trait]
+impl PerpMarketProvider for BitgetExchangeInfoProvider {
+    fn venue(&self) -> Venue {
+        self.venue.clone()
+    }
+
+    async fn perpetual_market_snapshots(&self) -> anyhow::Result<Vec<PerpMarketSnapshot>> {
+        let query = [("productType", BITGET_USDT_FUTURES.to_string())];
+        let (contracts_text, tickers_text) = tokio::try_join!(
+            self.public_get("/api/v2/mix/market/contracts", &query),
+            self.public_get("/api/v2/mix/market/tickers", &query),
+        )?;
+        parse_perpetual_market_snapshots(&contracts_text, &tickers_text)
+    }
+
+    async fn fetch_perp_order_book(&self, symbol: &Symbol, limit: usize) -> anyhow::Result<OrderBookLevels> {
+        let capped = limit.max(1);
+        let query = [
+            ("productType", BITGET_USDT_FUTURES.to_string()),
+            ("symbol", bitget_symbol(symbol)),
+            ("limit", bitget_merge_depth_limit_param(capped).to_string()),
+        ];
+        let text = self.public_get("/api/v2/mix/market/merge-depth", &query).await?;
+        parse_perp_order_book(&text, capped, now_ms())
+    }
+}
+
 impl BitgetExchangeInfoProvider {
     async fn funding_history_page(
         &self,
@@ -202,6 +258,14 @@ struct TickerEntry {
     symbol: String,
     #[serde(default)]
     funding_rate: String,
+    #[serde(default)]
+    mark_price: String,
+    #[serde(default)]
+    index_price: String,
+    #[serde(default)]
+    quote_volume: String,
+    #[serde(default)]
+    usdt_volume: String,
 }
 
 fn parse_predicted_funding_rates(
@@ -288,6 +352,12 @@ struct ContractEntry {
     symbol_type: String,
     #[serde(default)]
     fund_interval: String,
+    #[serde(default, rename = "minTradeUSDT")]
+    min_trade_usdt: String,
+    #[serde(default)]
+    maker_fee_rate: String,
+    #[serde(default)]
+    taker_fee_rate: String,
 }
 
 fn decimal_places_step(places: &str) -> Option<Decimal> {
@@ -330,6 +400,160 @@ fn parse_perpetual_market_precisions(text: &str) -> anyhow::Result<Vec<MarketPre
             })
         })
         .collect())
+}
+
+fn fee_from_bitget_contract(c: &ContractEntry) -> TradingFee {
+    let bps = Decimal::from(10_000);
+    let default_fee = default_bitget_perp_fee();
+    TradingFee {
+        maker_bps: opt_decimal(&c.maker_fee_rate)
+            .map(|r| r * bps)
+            .unwrap_or(default_fee.maker_bps),
+        taker_bps: opt_decimal(&c.taker_fee_rate)
+            .map(|r| r * bps)
+            .unwrap_or(default_fee.taker_bps),
+    }
+}
+
+fn parse_perp_contract_trading_fee(text: &str) -> anyhow::Result<TradingFee> {
+    let contracts: Vec<ContractEntry> = parse_bitget_data(text, "contracts")?;
+    Ok(contracts
+        .first()
+        .map(fee_from_bitget_contract)
+        .unwrap_or_else(default_bitget_perp_fee))
+}
+
+fn parse_perpetual_market_snapshots(
+    contracts_text: &str,
+    tickers_text: &str,
+) -> anyhow::Result<Vec<PerpMarketSnapshot>> {
+    let contracts: Vec<ContractEntry> = parse_bitget_data(contracts_text, "contracts")?;
+    let tickers: Vec<TickerEntry> = parse_bitget_data(tickers_text, "tickers")?;
+
+    let ticker_map: HashMap<String, (Decimal, Decimal, Decimal)> = tickers
+        .into_iter()
+        .filter_map(|t| {
+            let mark = opt_decimal(&t.mark_price).filter(|v| *v > Decimal::ZERO)?;
+            let idx = opt_decimal(&t.index_price).filter(|v| *v > Decimal::ZERO)?;
+            let qvol = opt_decimal(&t.usdt_volume)
+                .or_else(|| opt_decimal(&t.quote_volume))
+                .unwrap_or(Decimal::ZERO);
+            Some((t.symbol.to_ascii_uppercase(), (mark, idx, qvol)))
+        })
+        .collect();
+
+    let mut out = Vec::new();
+    for c in contracts {
+        if !c.symbol_type.is_empty() && c.symbol_type != "perpetual" {
+            continue;
+        }
+        if !c.quote_coin.eq_ignore_ascii_case("USDT") {
+            continue;
+        }
+        let key = c.symbol.to_ascii_uppercase();
+        let Some(base) = key.strip_suffix("USDT").filter(|b| !b.is_empty()) else {
+            continue;
+        };
+        let Some(&(mark_price, index_price, quote_volume_24h)) = ticker_map.get(&key) else {
+            continue;
+        };
+        let Some(qty_step) = opt_decimal(&c.size_multiplier)
+            .filter(|s| *s > Decimal::ZERO)
+            .or_else(|| decimal_places_step(&c.volume_place))
+        else {
+            continue;
+        };
+        let min_qty = opt_decimal(&c.min_trade_num).unwrap_or(qty_step).max(qty_step);
+        let price_tick = match (decimal_places_step(&c.price_place), opt_decimal(&c.price_end_step)) {
+            (Some(place), Some(end)) if end > Decimal::ZERO => place * end,
+            (Some(place), _) => place,
+            _ => Decimal::ZERO,
+        };
+        let symbol = Symbol::new(base, "USDT");
+        let qty_precision = QtyPrecision { qty_step, min_qty };
+        let precision = MarketPrecision {
+            symbol: symbol.clone(),
+            market: qty_precision,
+            limit: qty_precision,
+            price_tick,
+        };
+        let is_trading = c.symbol_status.is_empty() || c.symbol_status == "normal";
+        let min_notional_usdt = opt_decimal(&c.min_trade_usdt)
+            .filter(|v| *v > Decimal::ZERO)
+            .unwrap_or(Decimal::from(5));
+        let spec = binance_perp_contract_spec(&symbol);
+        let fee = fee_from_bitget_contract(&c);
+        out.push(PerpMarketSnapshot {
+            symbol,
+            mark_price,
+            index_price,
+            quote_volume_24h,
+            is_trading,
+            min_notional_usdt,
+            precision,
+            spec,
+            fee,
+        });
+    }
+    Ok(out)
+}
+
+fn json_val_decimal(value: &serde_json::Value) -> Option<Decimal> {
+    match value {
+        serde_json::Value::String(s) => opt_decimal(s),
+        serde_json::Value::Number(n) => n.to_string().parse().ok(),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct BitgetDepthData {
+    #[serde(default)]
+    asks: Vec<Vec<serde_json::Value>>,
+    #[serde(default)]
+    bids: Vec<Vec<serde_json::Value>>,
+    #[serde(default)]
+    ts: serde_json::Value,
+}
+
+fn parse_perp_order_book(text: &str, limit: usize, fallback_ts_ms: u64) -> anyhow::Result<OrderBookLevels> {
+    let data: BitgetDepthData = parse_bitget_data(text, "merge-depth")?;
+    let mut bids: Vec<(Decimal, Decimal)> = data
+        .bids
+        .into_iter()
+        .filter_map(|row| {
+            let px = json_val_decimal(row.first()?).filter(|v| *v > Decimal::ZERO)?;
+            let qty = json_val_decimal(row.get(1)?).filter(|v| *v > Decimal::ZERO)?;
+            Some((px, qty))
+        })
+        .collect();
+    bids.sort_by(|a, b| b.0.cmp(&a.0));
+    bids.truncate(limit);
+
+    let mut asks: Vec<(Decimal, Decimal)> = data
+        .asks
+        .into_iter()
+        .filter_map(|row| {
+            let px = json_val_decimal(row.first()?).filter(|v| *v > Decimal::ZERO)?;
+            let qty = json_val_decimal(row.get(1)?).filter(|v| *v > Decimal::ZERO)?;
+            Some((px, qty))
+        })
+        .collect();
+    asks.sort_by(|a, b| a.0.cmp(&b.0));
+    asks.truncate(limit);
+
+    let ts_ms = match &data.ts {
+        serde_json::Value::String(s) => s.parse::<u64>().ok(),
+        serde_json::Value::Number(n) => n.as_u64(),
+        _ => None,
+    }
+    .filter(|&t| t > 0)
+    .unwrap_or(fallback_ts_ms);
+    Ok(OrderBookLevels {
+        bids: Arc::new(bids),
+        asks: Arc::new(asks),
+        ts_ms,
+    })
 }
 
 #[cfg(test)]
@@ -404,5 +628,34 @@ mod tests {
     fn contract_spec_follows_multiplier_prefix() {
         assert_eq!(binance_perp_contract_spec(&Symbol::new("1000BONK", "USDT")).qty_unit, Decimal::from(1000));
         assert_eq!(bitget_symbol(&Symbol::new("1000BONK", "USDT")), "1000BONKUSDT");
+    }
+
+    #[test]
+    fn parses_bitget_market_snapshots_fees_and_depth() {
+        let contracts = r#"{"code":"00000","msg":"success","data":[
+            {"symbol":"1000BONKUSDT","quoteCoin":"USDT","minTradeNum":"10","minTradeUSDT":"5","sizeMultiplier":"1","volumePlace":"0","pricePlace":"6","priceEndStep":"5","symbolStatus":"normal","symbolType":"perpetual","makerFeeRate":"0.0002","takerFeeRate":"0.0006"}
+        ]}"#;
+        let tickers = r#"{"code":"00000","msg":"success","data":[
+            {"symbol":"1000BONKUSDT","fundingRate":"0.0005","markPrice":"0.025","indexPrice":"0.02495","usdtVolume":"3200000"}
+        ]}"#;
+        let snaps = parse_perpetual_market_snapshots(contracts, tickers).unwrap();
+        assert_eq!(snaps.len(), 1);
+        let s = &snaps[0];
+        assert_eq!(s.symbol, Symbol::new("1000BONK", "USDT"));
+        assert!(s.is_trading);
+        assert_eq!(s.spec.price_unit, Decimal::from(1000));
+        assert_eq!(s.fee.maker_bps, Decimal::from(2));
+        assert_eq!(s.fee.taker_bps, Decimal::from(6));
+        assert_eq!(s.quote_volume_24h, d("3200000"));
+
+        let depth = r#"{"code":"00000","msg":"success","data":{
+            "asks":[[0.0251,500],["0.0252","600"]],
+            "bids":[[0.0249,600],["0.0248","700"]],
+            "ts":"1700000002000"
+        }}"#;
+        let book = parse_perp_order_book(depth, 20, 0).unwrap();
+        assert_eq!(book.ts_ms, 1_700_000_002_000);
+        assert_eq!(book.bids[0], (d("0.0249"), d("600")));
+        assert_eq!(book.asks[0], (d("0.0251"), d("500")));
     }
 }

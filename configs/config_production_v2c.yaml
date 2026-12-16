@@ -1,0 +1,63 @@
+strategy:
+  id: "funding_arb_prod_v2c_smallcap"
+  enabled_exchanges: ["binanceusdm", "okx", "gate", "bitget"]
+  quote_currency: "USDT"
+
+storage:
+  # Step 2 起统一存入 Redis 独立策略命名空间，绝不与底座 arb_scanner:orders / arb_scanner:positions 混写
+  redis_key_prefix: "arb_scanner:strategy"
+
+capital_and_slots:
+  # 可选预设档位: 1000 / 5000 / 10000 (默认主基准) / 50000
+  total_capital_usd: 10000.0
+  max_positions: 5
+  effective_leverage: 1.0          # 真实单腿有效杠杆严格锁定 1.0x
+  exchange_nominal_leverage: 2     # 交易所接口表观杠杆设 2x 防开仓拒单，逐仓保证金按 1.0x 锁定
+  min_free_margin_buffer: 1.05     # 单所可用余额需 >= 1.05 * single_leg_usd
+
+liquidity_and_blacklist:
+  # 按总本金匹配: 1kU->500000 | 5kU~10kU->1000000 | 50kU->5000000
+  min_24h_qvol_usd: 1000000.0
+  min_top10_depth_mult: 5.0        # Orderbook 前 10 档挂单厚度 >= 5 * single_leg_usd
+  max_index_price_diff_pct: 1.50   # 两所现货指数价最大允许偏差 (%)，防同名异币
+  max_coin_lot_mismatch_pct: 1.00  # 双腿凑整后底层币数量最大允许误差 (%)
+  static_blacklist_pairs:
+    - {coin: "AI", exchange: "gate"}
+    - {coin: "ALL", exchange: "binanceusdm"}
+    - {coin: "ALL", exchange: "gate"}
+    - {coin: "H100", exchange: "gate"}
+
+entry_gates:
+  enter_fr_8h_pct: 0.20            # t0 当期 8h 等效费率差门槛 (%)
+  require_confirm_2p: true
+  prev_confirm_fr_8h_pct: 0.10     # t-1 前 8h 同向已实现费率差确认门槛 (%)
+  min_entry_spread_pct: 0.05       # 顺风进场基差下限 (%)
+  max_entry_spread_pct: 5.00       # 异常脱锚基差上限 (%)
+  cost_coverage_mult: 1.25         # 1.8*t0_fr + 0.6*max(0,sp0) >= 1.25 * est_4leg_cost
+  max_hours_to_next_funding: 2.5   # 距离下次净收租结算 <= 2.5h 才进场
+
+execution:
+  execution_style: "maker_taker"   # "maker_taker" (小资金旗舰) 或 "double_taker" (联调兜底)
+  maker_post_only: true
+  maker_timeout_sec: 20
+  maker_abort_min_spread_pct: 0.00 # 挂单等待期间若顺风基差跌破 0.00% 立即撤单
+  min_partial_hedge_usd: 15.0      # Maker 部分成交满 $15 立即触发 Taker 增量对冲
+  taker_ioc_slip_cap_pct: 0.50     # Taker IOC 保护限价最大容忍滑点 (%)
+
+risk_and_exit:
+  derisk_margin_loss_pct: 55.0     # P0: 任一腿单边保证金浮亏 >= 55% 立即双所市价全平 (保守可设 45%)
+  derisk_cooldown_hours: 24        # 触发主动防爆后该币种冷却 24h
+  adl_mismatch_tol_pct: 2.0        # P1: 双腿持仓币量偏差 > 2% 自动市价对齐
+  sl_single_leg_price_pct: -3.50   # P2: 跨所基差脱锚单腿等效止损线 (%)
+  min_hold_hours: 8                # 常规退出最小持仓小时数
+  max_hold_hours: 72               # P4: 最大持仓小时数
+  exit_fr_8h_pct: 0.00             # P4: 8h 滚动净费率差 < 0% 平仓
+  enable_spread_tp: true           # P3: 启用价差闭合提前止盈
+  tp_single_leg_price_pct: 0.35    # P3: 单腿等效价差收敛获利 >= 0.35%
+  tp_max_rem_spread_pct: 0.02      # P3: 剩余基差 <= +0.02%
+  tp_min_net_profit_pct: 0.10      # P3: 扣完四笔真实成本后净赚至少 +0.10%
+
+circuit_breakers:
+  max_daily_account_dd_pct: 3.0    # 单日全账户净值回撤达 3.0% 暂停开新仓 24h
+  max_ws_stale_sec: 5              # 行情 WebSocket 断流超过 5 秒暂停开新仓并切 REST 守护平仓
+  max_consecutive_hedge_errors: 2  # 连续 2 次对冲异常触发全局 Kill-Switch 锁定并电话/机器人告警

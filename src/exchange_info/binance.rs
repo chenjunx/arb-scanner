@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use anyhow::Context;
 use async_trait::async_trait;
@@ -9,12 +10,14 @@ use rust_decimal::Decimal;
 use serde::Deserialize;
 
 use crate::market_data::now_ms;
+use crate::market_data::orderbook::OrderBookLevels;
 use crate::types::{Symbol, Venue};
 
 use super::types::{
-    FundingRateRecord, MarketPrecision, PerpContractSpec, PredictedFundingRate, QtyPrecision, SpotPerpPair, TradingFee,
+    FundingRateRecord, MarketPrecision, PerpContractSpec, PerpMarketSnapshot, PredictedFundingRate, QtyPrecision,
+    SpotPerpPair, TradingFee,
 };
-use super::{ExchangeInfoProvider, FundingRateProvider};
+use super::{ExchangeInfoProvider, FundingRateProvider, PerpMarketProvider};
 
 const SPOT_MAINNET_HOST: &str = "https://api.binance.com";
 const SPOT_TESTNET_HOST: &str = "https://testnet.binance.vision";
@@ -28,8 +31,7 @@ const RECV_WINDOW_MS: u64 = 5_000;
 /// 权限即可，两个市场共用一把 key)。
 pub struct BinanceExchangeInfoProvider {
     venue: Venue,
-    api_key: String,
-    key_pair: Ed25519KeyPair,
+    auth: Option<(String, Ed25519KeyPair)>,
     spot_host: &'static str,
     futures_host: &'static str,
     http: reqwest::Client,
@@ -41,8 +43,19 @@ impl BinanceExchangeInfoProvider {
         let http = build_http_client(proxy)?;
         Ok(Self {
             venue,
-            api_key,
-            key_pair,
+            auth: Some((api_key, key_pair)),
+            spot_host: if testnet { SPOT_TESTNET_HOST } else { SPOT_MAINNET_HOST },
+            futures_host: if testnet { FUTURES_TESTNET_HOST } else { FUTURES_MAINNET_HOST },
+            http,
+        })
+    }
+
+    /// 构造只用于公开接口(交易对列表、下单精度、合约规格、资金费率)的客户端，不需要 API Key。
+    pub fn new_public(venue: Venue, testnet: bool, proxy: Option<&str>) -> anyhow::Result<Self> {
+        let http = build_http_client(proxy)?;
+        Ok(Self {
+            venue,
+            auth: None,
             spot_host: if testnet { SPOT_TESTNET_HOST } else { SPOT_MAINNET_HOST },
             futures_host: if testnet { FUTURES_TESTNET_HOST } else { FUTURES_MAINNET_HOST },
             http,
@@ -64,17 +77,21 @@ impl BinanceExchangeInfoProvider {
         path: &str,
         mut params: Vec<(String, String)>,
     ) -> anyhow::Result<String> {
+        let (api_key, key_pair) = self
+            .auth
+            .as_ref()
+            .context("BINANCE_API_KEY / BINANCE_API_SECRET required for signed binance exchange_info endpoint")?;
         params.push(("timestamp".to_string(), now_ms().to_string()));
         params.push(("recvWindow".to_string(), RECV_WINDOW_MS.to_string()));
         let query = build_query_string(&params);
-        let signature = sign_ed25519(&self.key_pair, &query);
+        let signature = sign_ed25519(key_pair, &query);
         let url = format!("{host}{path}?{query}&signature={signature}");
 
         crate::ratelimit::throttle(host).await;
         let resp = self
             .http
             .get(&url)
-            .header("X-MBX-APIKEY", &self.api_key)
+            .header("X-MBX-APIKEY", api_key)
             .send()
             .await
             .context("binance exchange_info request failed")?;
@@ -93,10 +110,13 @@ impl BinanceExchangeInfoProvider {
         let resp = self
             .http
             .get(&url)
+            .header(reqwest::header::ACCEPT_ENCODING, "gzip")
             .send()
             .await
             .context("binance exchange_info public request failed")?;
-        resp.text().await.context("failed to read binance exchange_info public response body")
+        super::read_http_text(resp)
+            .await
+            .context("failed to read binance exchange_info public response body")
     }
 
     fn binance_symbol(symbol: &Symbol) -> String {
@@ -126,6 +146,9 @@ impl ExchangeInfoProvider for BinanceExchangeInfoProvider {
     }
 
     async fn perpetual_trading_fee(&self, symbol: &Symbol) -> anyhow::Result<TradingFee> {
+        if self.auth.is_none() {
+            return Ok(default_binance_perp_fee());
+        }
         let params = vec![("symbol".to_string(), Self::binance_symbol(symbol))];
         let text = self
             .signed_request(self.futures_host, "/fapi/v1/commissionRate", params)
@@ -237,8 +260,57 @@ impl FundingRateProvider for BinanceExchangeInfoProvider {
     }
 }
 
+/// 币安 USDT-M 永续 VIP0 公开标准费率：Maker 0.02% (2 bps)，Taker 0.05% (5 bps)。
+fn default_binance_perp_fee() -> TradingFee {
+    TradingFee {
+        maker_bps: Decimal::from(2),
+        taker_bps: Decimal::from(5),
+    }
+}
+
+fn binance_depth_bucket(limit: usize) -> usize {
+    match limit {
+        0..=5 => 5,
+        6..=10 => 10,
+        11..=20 => 20,
+        21..=50 => 50,
+        51..=100 => 100,
+        101..=500 => 500,
+        _ => 1000,
+    }
+}
+
+#[async_trait]
+impl PerpMarketProvider for BinanceExchangeInfoProvider {
+    fn venue(&self) -> Venue {
+        self.venue.clone()
+    }
+
+    async fn perpetual_market_snapshots(&self) -> anyhow::Result<Vec<PerpMarketSnapshot>> {
+        let (info_text, premium_text, ticker_text) = tokio::try_join!(
+            self.public_request(self.futures_host, "/fapi/v1/exchangeInfo", Vec::new()),
+            self.public_request(self.futures_host, "/fapi/v1/premiumIndex", Vec::new()),
+            self.public_request(self.futures_host, "/fapi/v1/ticker/24hr", Vec::new()),
+        )?;
+        parse_perpetual_market_snapshots(&info_text, &premium_text, &ticker_text)
+    }
+
+    async fn fetch_perp_order_book(&self, symbol: &Symbol, limit: usize) -> anyhow::Result<OrderBookLevels> {
+        let capped = limit.max(1);
+        let bucket = binance_depth_bucket(capped);
+        let params = vec![
+            ("symbol".to_string(), Self::binance_symbol(symbol)),
+            ("limit".to_string(), bucket.to_string()),
+        ];
+        let text = self
+            .public_request(self.futures_host, "/fapi/v1/depth", params)
+            .await?;
+        parse_perp_order_book(&text, capped, now_ms())
+    }
+}
+
 fn build_http_client(proxy: Option<&str>) -> anyhow::Result<reqwest::Client> {
-    let mut builder = reqwest::Client::builder();
+    let mut builder = reqwest::Client::builder().timeout(std::time::Duration::from_secs(30));
     if let Some(proxy) = proxy {
         let proxy = reqwest::Proxy::all(format!("http://{proxy}")).context("invalid proxy address")?;
         builder = builder.proxy(proxy);
@@ -374,6 +446,8 @@ struct FuturesExchangeInfoResponse {
 
 #[derive(Debug, Deserialize)]
 struct FuturesSymbolInfo {
+    #[serde(default)]
+    symbol: String,
     status: String,
     #[serde(rename = "contractType")]
     contract_type: String,
@@ -381,6 +455,8 @@ struct FuturesSymbolInfo {
     base_asset: String,
     #[serde(rename = "quoteAsset")]
     quote_asset: String,
+    #[serde(default, rename = "marginAsset")]
+    margin_asset: String,
     #[serde(default)]
     filters: Vec<serde_json::Value>,
 }
@@ -601,6 +677,172 @@ pub fn binance_perp_contract_spec(symbol: &Symbol) -> PerpContractSpec {
         .map(|(multiplier, _)| Decimal::from(multiplier))
         .unwrap_or(Decimal::ONE);
     PerpContractSpec { price_unit: multiplier, qty_unit: multiplier }
+}
+
+fn extract_min_notional(filters: &[serde_json::Value]) -> Decimal {
+    for f in filters {
+        let Some(ft) = f.get("filterType").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if matches!(ft, "MIN_NOTIONAL" | "NOTIONAL") {
+            if let Some(val) = f
+                .get("notional")
+                .or_else(|| f.get("minNotional"))
+                .and_then(|v| v.as_str())
+                .and_then(|s| s.parse::<Decimal>().ok())
+                .filter(|d| *d > Decimal::ZERO)
+            {
+                return val;
+            }
+        }
+    }
+    Decimal::from(5)
+}
+
+#[derive(Debug, Deserialize)]
+struct PremiumSnapshotEntry {
+    symbol: String,
+    #[serde(default, rename = "markPrice")]
+    mark_price: String,
+    #[serde(default, rename = "indexPrice")]
+    index_price: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct Ticker24hEntry {
+    symbol: String,
+    #[serde(default, rename = "quoteVolume")]
+    quote_volume: String,
+}
+
+fn parse_opt_dec(raw: &str) -> Option<Decimal> {
+    let t = raw.trim();
+    if t.is_empty() { None } else { t.parse().ok() }
+}
+
+fn parse_perpetual_market_snapshots(
+    info_text: &str,
+    premium_text: &str,
+    ticker_text: &str,
+) -> anyhow::Result<Vec<PerpMarketSnapshot>> {
+    if let Ok(err) = serde_json::from_str::<ErrorResponse>(info_text) {
+        anyhow::bail!("binance futures exchangeInfo error {}: {}", err.code, err.msg);
+    }
+    if let Ok(err) = serde_json::from_str::<ErrorResponse>(premium_text) {
+        anyhow::bail!("binance futures premiumIndex error {}: {}", err.code, err.msg);
+    }
+    if let Ok(err) = serde_json::from_str::<ErrorResponse>(ticker_text) {
+        anyhow::bail!("binance futures ticker/24hr error {}: {}", err.code, err.msg);
+    }
+
+    let info: FuturesExchangeInfoResponse =
+        serde_json::from_str(info_text).context("failed to parse binance futures exchangeInfo response")?;
+    let premiums: Vec<PremiumSnapshotEntry> =
+        serde_json::from_str(premium_text).context("failed to parse binance futures premiumIndex response")?;
+    let tickers: Vec<Ticker24hEntry> =
+        serde_json::from_str(ticker_text).context("failed to parse binance futures ticker/24hr response")?;
+
+    let premium_map: HashMap<String, (Decimal, Decimal)> = premiums
+        .into_iter()
+        .filter_map(|p| {
+            let mark = parse_opt_dec(&p.mark_price).filter(|v| *v > Decimal::ZERO)?;
+            let idx = parse_opt_dec(&p.index_price).filter(|v| *v > Decimal::ZERO)?;
+            Some((p.symbol.to_ascii_uppercase(), (mark, idx)))
+        })
+        .collect();
+
+    let vol_map: HashMap<String, Decimal> = tickers
+        .into_iter()
+        .filter_map(|t| Some((t.symbol.to_ascii_uppercase(), parse_opt_dec(&t.quote_volume)?)))
+        .collect();
+
+    let fee = default_binance_perp_fee();
+    let mut out = Vec::new();
+    for s in info.symbols {
+        if s.contract_type != "PERPETUAL" || !s.quote_asset.eq_ignore_ascii_case("USDT") {
+            continue;
+        }
+        if !s.margin_asset.is_empty() && !s.margin_asset.eq_ignore_ascii_case("USDT") {
+            continue;
+        }
+        if s.symbol.contains('_') {
+            continue;
+        }
+        let symbol = Symbol::new(s.base_asset, s.quote_asset);
+        let key = if s.symbol.is_empty() {
+            BinanceExchangeInfoProvider::binance_symbol(&symbol)
+        } else {
+            s.symbol.to_ascii_uppercase()
+        };
+        let Some(precision) = build_market_precision(symbol.clone(), &s.filters) else {
+            continue;
+        };
+        let Some(&(mark_price, index_price)) = premium_map.get(&key) else {
+            continue;
+        };
+        let quote_volume_24h = vol_map.get(&key).copied().unwrap_or(Decimal::ZERO);
+        let min_notional_usdt = extract_min_notional(&s.filters);
+        let spec = binance_perp_contract_spec(&symbol);
+        out.push(PerpMarketSnapshot {
+            symbol,
+            mark_price,
+            index_price,
+            quote_volume_24h,
+            is_trading: s.status == "TRADING",
+            min_notional_usdt,
+            precision,
+            spec,
+            fee,
+        });
+    }
+    Ok(out)
+}
+
+#[derive(Debug, Deserialize)]
+struct DepthResponse {
+    #[serde(default, rename = "E")]
+    event_time_ms: Option<u64>,
+    #[serde(default)]
+    bids: Vec<[String; 2]>,
+    #[serde(default)]
+    asks: Vec<[String; 2]>,
+}
+
+fn parse_perp_order_book(text: &str, limit: usize, fallback_ts_ms: u64) -> anyhow::Result<OrderBookLevels> {
+    if let Ok(err) = serde_json::from_str::<ErrorResponse>(text) {
+        anyhow::bail!("binance futures depth error {}: {}", err.code, err.msg);
+    }
+    let resp: DepthResponse =
+        serde_json::from_str(text).with_context(|| format!("failed to parse binance futures depth: {text}"))?;
+    let mut bids: Vec<(Decimal, Decimal)> = resp
+        .bids
+        .into_iter()
+        .filter_map(|[p, q]| {
+            let px = parse_opt_dec(&p).filter(|v| *v > Decimal::ZERO)?;
+            let qty = parse_opt_dec(&q).filter(|v| *v > Decimal::ZERO)?;
+            Some((px, qty))
+        })
+        .collect();
+    bids.sort_by(|a, b| b.0.cmp(&a.0));
+    bids.truncate(limit);
+
+    let mut asks: Vec<(Decimal, Decimal)> = resp
+        .asks
+        .into_iter()
+        .filter_map(|[p, q]| {
+            let px = parse_opt_dec(&p).filter(|v| *v > Decimal::ZERO)?;
+            let qty = parse_opt_dec(&q).filter(|v| *v > Decimal::ZERO)?;
+            Some((px, qty))
+        })
+        .collect();
+    asks.sort_by(|a, b| a.0.cmp(&b.0));
+    asks.truncate(limit);
+
+    Ok(OrderBookLevels {
+        bids: Arc::new(bids),
+        asks: Arc::new(asks),
+        ts_ms: resp.event_time_ms.filter(|&t| t > 0).unwrap_or(fallback_ts_ms),
+    })
 }
 
 #[cfg(test)]
@@ -916,5 +1158,55 @@ mod tests {
         let spot = vec![Symbol::new("BTC", "USDT")];
         let perp = vec![Symbol::new("ETH", "USDT"), Symbol::new("1000RATS", "USDT")];
         assert!(build_spot_perp_pairs(&spot, &perp).is_empty());
+    }
+
+    #[test]
+    fn parses_perpetual_market_snapshots_and_depth() {
+        let info = r#"{"symbols":[
+            {
+                "symbol":"1000PEPEUSDT",
+                "status":"TRADING",
+                "contractType":"PERPETUAL",
+                "baseAsset":"1000PEPE",
+                "quoteAsset":"USDT",
+                "marginAsset":"USDT",
+                "filters":[
+                    {"filterType":"PRICE_FILTER","tickSize":"0.000001"},
+                    {"filterType":"LOT_SIZE","stepSize":"1","minQty":"1"},
+                    {"filterType":"MIN_NOTIONAL","notional":"5"}
+                ]
+            },
+            {
+                "symbol":"BTCUSDT_261225",
+                "status":"TRADING",
+                "contractType":"CURRENT_QUARTER",
+                "baseAsset":"BTC",
+                "quoteAsset":"USDT",
+                "filters":[{"filterType":"LOT_SIZE","stepSize":"0.001","minQty":"0.001"}]
+            }
+        ]}"#;
+        let premium = r#"[
+            {"symbol":"1000PEPEUSDT","markPrice":"0.0125","indexPrice":"0.01248"},
+            {"symbol":"BTCUSDT_261225","markPrice":"90000","indexPrice":"89500"}
+        ]"#;
+        let tickers = r#"[{"symbol":"1000PEPEUSDT","quoteVolume":"123456789.5"}]"#;
+
+        let snaps = parse_perpetual_market_snapshots(info, premium, tickers).unwrap();
+        assert_eq!(snaps.len(), 1);
+        let s = &snaps[0];
+        assert_eq!(s.symbol, Symbol::new("1000PEPE", "USDT"));
+        assert!(s.is_trading);
+        assert_eq!(s.mark_price, "0.0125".parse::<Decimal>().unwrap());
+        assert_eq!(s.index_price, "0.01248".parse::<Decimal>().unwrap());
+        assert_eq!(s.quote_volume_24h, "123456789.5".parse::<Decimal>().unwrap());
+        assert_eq!(s.min_notional_usdt, Decimal::from(5));
+        assert_eq!(s.spec.price_unit, Decimal::from(1000));
+        assert_eq!(s.spec.qty_unit, Decimal::from(1000));
+
+        let depth = r#"{"E":1700000001234,"bids":[["0.0124","100"],["0.0125","200"]],"asks":[["0.0127","50"],["0.0126","80"]]}"#;
+        let book = parse_perp_order_book(depth, 1, 999).unwrap();
+        assert_eq!(book.ts_ms, 1_700_000_001_234);
+        assert_eq!(book.bids.as_ref(), &vec![("0.0125".parse().unwrap(), Decimal::from(200))]);
+        assert_eq!(book.asks.as_ref(), &vec![("0.0126".parse().unwrap(), Decimal::from(80))]);
     }
 }

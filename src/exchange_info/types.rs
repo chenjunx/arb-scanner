@@ -107,3 +107,19 @@ impl PerpContractSpec {
         qty * self.price_unit
     }
 }
+
+/// 单个 USDT 永续合约的公开市场快照：一次性汇聚标记价、现货指数价、24h USDT
+/// 成交额、是否正常交易、最小下单名义金额、下单精度、合约面值规格与公开标准手续费率，
+/// 供全市场扫描器在内存里毫秒级完成粗筛与等币量凑整，无需逐个合约串行打 REST。
+#[derive(Debug, Clone, PartialEq)]
+pub struct PerpMarketSnapshot {
+    pub symbol: Symbol,
+    pub mark_price: Decimal,
+    pub index_price: Decimal,
+    pub quote_volume_24h: Decimal,
+    pub is_trading: bool,
+    pub min_notional_usdt: Decimal,
+    pub precision: MarketPrecision,
+    pub spec: PerpContractSpec,
+    pub fee: TradingFee,
+}
