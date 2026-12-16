@@ -13,7 +13,15 @@ from strategies.funding_arb_v2c.config import (  # noqa: E402
     StrategyConfig,
     load_strategy_config,
 )
+from strategies.funding_arb_v2c.ledger import (  # noqa: E402
+    InMemoryStrategyStore,
+    StrategyLedger,
+)
 from strategies.funding_arb_v2c.scanner import FundingArbScannerStrategy  # noqa: E402
+from strategies.funding_arb_v2c.strategy import (  # noqa: E402
+    FundingArbShadowStrategy,
+    format_shadow_status_report,
+)
 
 
 def build_demo_mock_runner() -> arb_scanner.MockRunner:
@@ -22,7 +30,6 @@ def build_demo_mock_runner() -> arb_scanner.MockRunner:
     """
     now = arb_scanner.now_ms()
     next_1h = ((now // 3_600_000) + 1) * 3_600_000
-    # 确保在 2.5h 窗口内：设下次 8h 结算在 1.5 小时后
     next_8h = now + 90 * 60_000
 
     binance = arb_scanner.MockVenueConfig("binanceusdm", tick_interval_ms=None)
@@ -30,7 +37,6 @@ def build_demo_mock_runner() -> arb_scanner.MockRunner:
     okx = arb_scanner.MockVenueConfig("okx", tick_interval_ms=None)
     bitget = arb_scanner.MockVenueConfig("bitget", tick_interval_ms=None)
 
-    # 1) 命中案例: PEPE — Gate (1h 周期, 单次 +0.08% => 折8h +0.64%) 空 vs Binance 1000PEPE (8h 周期, +0.04%) 多
     binance.add_snapshot(
         "1000PEPE/USDT",
         mark_price="0.01200",
@@ -74,7 +80,6 @@ def build_demo_mock_runner() -> arb_scanner.MockRunner:
         asks=[("0.00001206", "1200"), ("0.00001207", "2000")],
     )
 
-    # 2) 对照拦截案例 A: FAKE — 两所同名异币，现货指数价差 40% (> 1.5% 被 G1 拦截)
     okx.add_snapshot(
         "FAKE/USDT",
         mark_price="1.40",
@@ -98,7 +103,6 @@ def build_demo_mock_runner() -> arb_scanner.MockRunner:
     )
     bitget.set_predicted_funding("FAKE/USDT", "0.0001", next_8h, 8)
 
-    # 3) 对照拦截案例 B: REV — 费率达标但空头价低于多头价（逆风基差被 G5 拦截，进入观察名单）
     okx.add_snapshot(
         "REV/USDT",
         mark_price="10.00",
@@ -132,7 +136,7 @@ def build_demo_mock_runner() -> arb_scanner.MockRunner:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Production_v2C Step 1: 跨所永续资金费率套利全市场只读信号扫描器（暂不下单）"
+        description="Production_v2C: 跨所永续资金费率套利扫描器 (Step 1) 与 Shadow 影子模拟盘 (Step 2)"
     )
     parser.add_argument(
         "--config",
@@ -141,14 +145,35 @@ def parse_args() -> argparse.Namespace:
         help="YAML 配置文件路径",
     )
     parser.add_argument(
+        "--shadow",
+        action="store_true",
+        help="启用 Step 2 Shadow 影子模拟持仓闭环（按实时盘口虚拟开平仓并持久化至独立 Redis 命名空间，不发真单）",
+    )
+    parser.add_argument(
+        "--status",
+        action="store_true",
+        help="查看独立 Redis 策略命名空间中的当前 Shadow 活跃持仓、历史平仓与三维归因账单后立即退出",
+    )
+    parser.add_argument(
+        "--reset-shadow",
+        action="store_true",
+        help="清空 Redis 中当前策略的 shadow 模拟账本数据（不影响底座任何订单/真实仓位 Key）后退出",
+    )
+    parser.add_argument(
+        "--redis-url",
+        type=str,
+        default=None,
+        help="可选 Redis 连接地址（默认读取环境变量 REDIS_URL 或 redis://127.0.0.1:6379/）",
+    )
+    parser.add_argument(
         "--once",
         action="store_true",
-        help="执行单次全市场扫描打印结果后立即退出",
+        help="执行单轮（扫描或 Shadow 首轮扫描+建仓）后立即退出",
     )
     parser.add_argument(
         "--mock",
         action="store_true",
-        help="使用内置离线沙箱数据运行（无需联网）",
+        help="使用内置离线沙箱数据运行（无需联网、无需启动 Redis）",
     )
     parser.add_argument(
         "--proxy",
@@ -166,9 +191,30 @@ def parse_args() -> argparse.Namespace:
         "--dump-jsonl",
         type=str,
         default=None,
-        help="可选将每轮扫描命中的拟下单清单追加写入指定 JSONL 文件",
+        help="纯扫描模式下可选将每轮命中的拟下单清单追加写入指定 JSONL 文件",
     )
     return parser.parse_args()
+
+
+def _open_redis_shadow_ledger(config: StrategyConfig, redis_url: str | None) -> StrategyLedger:
+    ns = config.strategy_redis_namespace("shadow")
+    store = arb_scanner.StrategyRedisStore(ns, redis_url)
+    return StrategyLedger(store)
+
+
+def _clear_shadow_namespace(ledger: StrategyLedger) -> None:
+    all_pos = ledger.list_all_positions()
+    for p in all_pos:
+        ledger.backend.delete(f"leg_audits:{p.position_id}")
+        ledger.backend.delete(f"funding_flows:{p.position_id}")
+    for sub in (
+        StrategyLedger.SUBKEY_PAIRS,
+        StrategyLedger.SUBKEY_ACTIVE_IDS,
+        StrategyLedger.SUBKEY_COOLDOWNS,
+        StrategyLedger.SUBKEY_SEQ,
+        StrategyLedger.SUBKEY_SUMMARY,
+    ):
+        ledger.backend.delete(sub)
 
 
 def main() -> None:
@@ -176,12 +222,38 @@ def main() -> None:
     cfg_path = Path(args.config)
     config: StrategyConfig = load_strategy_config(cfg_path) if cfg_path.exists() else StrategyConfig()
 
-    strategy = FundingArbScannerStrategy(
-        config,
-        once=args.once,
-        normal_interval_sec=args.interval_sec,
-        dump_jsonl_path=args.dump_jsonl,
-    )
+    if args.reset_shadow:
+        ledger = _open_redis_shadow_ledger(config, args.redis_url)
+        _clear_shadow_namespace(ledger)
+        print(f"已清空策略私有模拟账本命名空间: {ledger.namespace}")
+        return
+
+    if args.status:
+        ledger = _open_redis_shadow_ledger(config, args.redis_url)
+        print(format_shadow_status_report(ledger, config))
+        return
+
+    if args.shadow:
+        if args.mock:
+            backend = InMemoryStrategyStore(config.strategy_redis_namespace("shadow"))
+        else:
+            backend = arb_scanner.StrategyRedisStore(
+                config.strategy_redis_namespace("shadow"), args.redis_url
+            )
+        ledger = StrategyLedger(backend)
+        strategy: object = FundingArbShadowStrategy(
+            config,
+            ledger,
+            once=args.once,
+            normal_scan_sec=args.interval_sec,
+        )
+    else:
+        strategy = FundingArbScannerStrategy(
+            config,
+            once=args.once,
+            normal_interval_sec=args.interval_sec,
+            dump_jsonl_path=args.dump_jsonl,
+        )
 
     if args.mock:
         runner = build_demo_mock_runner()
@@ -192,6 +264,7 @@ def main() -> None:
     runner = arb_scanner.EngineRunner(
         venues,
         live=False,
+        redis_url=args.redis_url,
         proxy=args.proxy,
         report_interval_secs=0,
         funding_interval_secs=0,

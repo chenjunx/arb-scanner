@@ -9,6 +9,7 @@
 //!   `Arc<Vec<(Decimal, Decimal)>>`），避免每帧回调时深拷贝生成 Python 列表。
 
 pub mod adapter;
+pub mod redis_store;
 pub mod runner;
 pub mod types;
 
@@ -30,6 +31,7 @@ use crate::strategy::kstar_store::KStarStore;
 use crate::types::{Symbol, Venue};
 
 use self::adapter::StrategyContext;
+use self::redis_store::PyStrategyRedisStore;
 use self::runner::{EngineRunner, MockRunner, MockVenueConfig, VenueConfig};
 use self::types::{
     PyFundingRate, PyKline, PyOrder, PyOrderBook, PyOrderEvent, PyPerpContractSpec, PyPerpMarketSnapshot,
@@ -221,6 +223,7 @@ fn arb_scanner(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<EngineRunner>()?;
     m.add_class::<MockVenueConfig>()?;
     m.add_class::<MockRunner>()?;
+    m.add_class::<PyStrategyRedisStore>()?;
 
     Ok(())
 }

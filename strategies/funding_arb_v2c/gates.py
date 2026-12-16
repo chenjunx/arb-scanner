@@ -215,6 +215,7 @@ class FunnelStats:
     rejected_g1_blacklist_or_status: int = 0
     rejected_g1_index_price: int = 0
     rejected_g2_macro_qvol: int = 0
+    rejected_g3_active_or_cooldown: int = 0
     rejected_g4_t0_fr: int = 0
     rejected_g7_window: int = 0
     passed_coarse_stage: int = 0
@@ -295,7 +296,14 @@ def normalize_venue_snapshots(
     return by_coin
 
 
-def run_full_market_scan(ctx: Any, config: StrategyConfig) -> ScanReport:
+def run_full_market_scan(
+    ctx: Any,
+    config: StrategyConfig,
+    *,
+    active_coins: set[str] | frozenset[str] = frozenset(),
+    cooldown_coins: set[str] | frozenset[str] = frozenset(),
+    occupied_slots: int = 0,
+) -> ScanReport:
     """执行一轮完整的四所公开行情全市场 G1~G7 套利信号扫描（纯只读，绝不发单）。"""
     start_ms = int(ctx.now_ms())
     stats = FunnelStats()
@@ -459,6 +467,11 @@ def run_full_market_scan(ctx: Any, config: StrategyConfig) -> ScanReport:
                 min_qvol = min(s_leg.quote_volume_24h, l_leg.quote_volume_24h)
                 if min_qvol < config.liquidity.min_24h_qvol_usd:
                     stats.rejected_g2_macro_qvol += 1
+                    continue
+
+                # G3-币种去重与冷却拦截: 已持仓或处于防爆/止损冷却期的币种禁止重复开仓
+                if coin in active_coins or coin in cooldown_coins:
+                    stats.rejected_g3_active_or_cooldown += 1
                     continue
 
                 # G4-t0: 当期 8h 等效费率差门槛
@@ -735,9 +748,9 @@ def run_full_market_scan(ctx: Any, config: StrategyConfig) -> ScanReport:
 
     ranked = sorted(best_by_coin.values(), key=lambda c: c.net_edge_score_pct, reverse=True)
     stats.passed_unique_coins = len(ranked)
-    max_pos = config.capital.max_positions
-    selected = ranked[:max_pos]
-    overflow = ranked[max_pos:]
+    free_slots = max(0, config.capital.max_positions - max(0, occupied_slots))
+    selected = ranked[:free_slots]
+    overflow = ranked[free_slots:]
     stats.selected_slots = len(selected)
 
     near_miss_pool.sort(key=lambda r: r.delta_fr_t0_8h_pct, reverse=True)

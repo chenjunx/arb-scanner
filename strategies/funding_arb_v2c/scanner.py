@@ -60,6 +60,7 @@ def format_scan_report(report: ScanReport, config: StrategyConfig) -> str:
         f"-> [G1合规/状态 -{st.rejected_g1_blacklist_or_status}] "
         f"-> [G1指数偏差>1.5% -{st.rejected_g1_index_price}] "
         f"-> [G2成交额 -{st.rejected_g2_macro_qvol}] "
+        f"-> [G3已持仓/冷却 -{st.rejected_g3_active_or_cooldown}] "
         f"-> [G4当期费率 -{st.rejected_g4_t0_fr}] "
         f"-> [G7结算窗口 -{st.rejected_g7_window}] "
         f"=> 粗筛通过={st.passed_coarse_stage}"

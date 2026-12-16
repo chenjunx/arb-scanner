@@ -96,6 +96,32 @@ class ExecutionConfig:
 
 
 @dataclass(frozen=True)
+class RiskExitConfig:
+    derisk_margin_loss_pct: Decimal = Decimal("55.0")
+    derisk_cooldown_hours: Decimal = Decimal("24")
+    adl_mismatch_tol_pct: Decimal = Decimal("2.0")
+    sl_single_leg_price_pct: Decimal = Decimal("-3.50")
+    min_hold_hours: Decimal = Decimal("8")
+    max_hold_hours: Decimal = Decimal("72")
+    exit_fr_8h_pct: Decimal = Decimal("0.00")
+    enable_pre_settlement_exit: bool = True
+    pre_settlement_exit_fr_8h_pct: Decimal = Decimal("-0.05")
+    pre_settlement_window_minutes: Decimal = Decimal("15")
+    enable_spread_tp: bool = True
+    tp_single_leg_price_pct: Decimal = Decimal("0.35")
+    tp_max_rem_spread_pct: Decimal = Decimal("0.02")
+    tp_min_net_profit_pct: Decimal = Decimal("0.10")
+
+
+@dataclass(frozen=True)
+class CircuitBreakersConfig:
+    max_daily_account_dd_pct: Decimal = Decimal("3.0")
+    max_ws_stale_sec: int = 5
+    max_consecutive_hedge_errors: int = 2
+    kill_switch_file: str = "logs/funding_arb_v2c.kill"
+
+
+@dataclass(frozen=True)
 class StrategyConfig:
     strategy_id: str = "funding_arb_prod_v2c_smallcap"
     enabled_venues: tuple[str, ...] = (
@@ -110,6 +136,8 @@ class StrategyConfig:
     liquidity: LiquidityBlacklistConfig = field(default_factory=LiquidityBlacklistConfig)
     gates: EntryGatesConfig = field(default_factory=EntryGatesConfig)
     execution: ExecutionConfig = field(default_factory=ExecutionConfig)
+    risk: RiskExitConfig = field(default_factory=RiskExitConfig)
+    breakers: CircuitBreakersConfig = field(default_factory=CircuitBreakersConfig)
 
     def strategy_redis_namespace(self, mode: str) -> str:
         clean_mode = mode.strip().lower()
@@ -188,6 +216,32 @@ def load_strategy_config(path: str | Path) -> StrategyConfig:
         fee_overrides_bps=overrides,
     )
 
+    risk_sec = data.get("risk_and_exit") or {}
+    risk = RiskExitConfig(
+        derisk_margin_loss_pct=_dec(risk_sec.get("derisk_margin_loss_pct", "55.0")),
+        derisk_cooldown_hours=_dec(risk_sec.get("derisk_cooldown_hours", "24")),
+        adl_mismatch_tol_pct=_dec(risk_sec.get("adl_mismatch_tol_pct", "2.0")),
+        sl_single_leg_price_pct=_dec(risk_sec.get("sl_single_leg_price_pct", "-3.50")),
+        min_hold_hours=_dec(risk_sec.get("min_hold_hours", "8")),
+        max_hold_hours=_dec(risk_sec.get("max_hold_hours", "72")),
+        exit_fr_8h_pct=_dec(risk_sec.get("exit_fr_8h_pct", "0.00")),
+        enable_pre_settlement_exit=bool(risk_sec.get("enable_pre_settlement_exit", True)),
+        pre_settlement_exit_fr_8h_pct=_dec(risk_sec.get("pre_settlement_exit_fr_8h_pct", "-0.05")),
+        pre_settlement_window_minutes=_dec(risk_sec.get("pre_settlement_window_minutes", "15")),
+        enable_spread_tp=bool(risk_sec.get("enable_spread_tp", True)),
+        tp_single_leg_price_pct=_dec(risk_sec.get("tp_single_leg_price_pct", "0.35")),
+        tp_max_rem_spread_pct=_dec(risk_sec.get("tp_max_rem_spread_pct", "0.02")),
+        tp_min_net_profit_pct=_dec(risk_sec.get("tp_min_net_profit_pct", "0.10")),
+    )
+
+    cb_sec = data.get("circuit_breakers") or {}
+    breakers = CircuitBreakersConfig(
+        max_daily_account_dd_pct=_dec(cb_sec.get("max_daily_account_dd_pct", "3.0")),
+        max_ws_stale_sec=int(cb_sec.get("max_ws_stale_sec", 5)),
+        max_consecutive_hedge_errors=int(cb_sec.get("max_consecutive_hedge_errors", 2)),
+        kill_switch_file=str(cb_sec.get("kill_switch_file", "logs/funding_arb_v2c.kill")).strip(),
+    )
+
     return StrategyConfig(
         strategy_id=str(strat_sec.get("id", "funding_arb_prod_v2c_smallcap")).strip(),
         enabled_venues=tuple(seen_venues),
@@ -197,4 +251,6 @@ def load_strategy_config(path: str | Path) -> StrategyConfig:
         liquidity=liquidity,
         gates=gates,
         execution=execution,
+        risk=risk,
+        breakers=breakers,
     )
