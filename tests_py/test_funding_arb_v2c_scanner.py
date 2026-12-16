@@ -25,9 +25,10 @@ DEFAULT_YAML = PROJECT_ROOT / "configs" / "config_production_v2c.yaml"
 def test_config_yaml_loads_and_isolates_redis_namespace():
     cfg = load_strategy_config(DEFAULT_YAML)
     assert cfg.strategy_id == "funding_arb_prod_v2c_smallcap"
-    assert cfg.capital.total_capital_usd == Decimal("10000")
-    assert cfg.capital.slot_total_usd == Decimal("2000")
-    assert cfg.capital.single_leg_usd == Decimal("1000")
+    assert cfg.capital.total_capital_usd == Decimal("1000")
+    assert cfg.capital.slot_total_usd == Decimal("200")
+    assert cfg.capital.single_leg_usd == Decimal("100")
+    assert cfg.liquidity.min_24h_qvol_usd == Decimal("500000")
     assert cfg.strategy_redis_namespace("shadow") == "arb_scanner:strategy:funding_arb_prod_v2c_smallcap:shadow"
     assert cfg.strategy_redis_namespace("live") == "arb_scanner:strategy:funding_arb_prod_v2c_smallcap:live"
     assert is_blacklisted_contract("AI", "AI", "gate", cfg.liquidity.static_blacklist_pairs)
@@ -170,7 +171,7 @@ def test_mock_runner_full_funnel_scan_places_zero_orders():
         index_price="0.00001203",
         quote_volume_24h="20000000",
         price_unit="1",
-        qty_unit="10000000",
+        qty_unit="1000000",
         qty_step="1",
         min_qty="1",
         maker_bps="1.5",
@@ -183,8 +184,8 @@ def test_mock_runner_full_funnel_scan_places_zero_orders():
     )
     gate.set_order_book(
         "PEPE/USDT",
-        bids=[("0.00001204", "100")],
-        asks=[("0.00001206", "100")],
+        bids=[("0.00001204", "1000")],
+        asks=[("0.00001206", "1000")],
     )
 
     # 2. AI: 静态黑名单 (AI, gate) 应被 G1 拦截
@@ -222,6 +223,6 @@ def test_mock_runner_full_funnel_scan_places_zero_orders():
     assert cand.short_leg.venue == "gate_futures"
     assert cand.long_leg.venue == "binance_futures"
     assert cand.order_plan.qty_short_native == Decimal("8")
-    assert cand.order_plan.qty_long_native == Decimal("80000")
-    assert cand.order_plan.coins_short == Decimal("80000000")
-    assert cand.order_plan.coins_long == Decimal("80000000")
+    assert cand.order_plan.qty_long_native == Decimal("8000")
+    assert cand.order_plan.coins_short == Decimal("8000000")
+    assert cand.order_plan.coins_long == Decimal("8000000")

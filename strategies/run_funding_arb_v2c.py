@@ -56,7 +56,7 @@ def build_demo_mock_runner() -> arb_scanner.MockRunner:
         index_price="0.00001202",
         quote_volume_24h="24000000",
         price_unit="1",
-        qty_unit="10000000",  # 1 张 = 10,000,000 PEPE
+        qty_unit="1000000",  # 1 张 = 1,000,000 PEPE ≈ $12.05，兼容 1kU ($100/腿) 与 10kU 档位
         qty_step="1",
         min_qty="1",
         price_tick="0.00000001",
@@ -68,11 +68,10 @@ def build_demo_mock_runner() -> arb_scanner.MockRunner:
         "PEPE/USDT",
         [("0.0004", now - i * 3_600_000) for i in range(1, 9)],
     )
-    # 1 张 = 1e7 PEPE ≈ $120.5, 100 张 ≈ $12,050 (> 5 * $1,000)
     gate.set_order_book(
         "PEPE/USDT",
-        bids=[("0.00001204", "120"), ("0.00001203", "200")],
-        asks=[("0.00001206", "120"), ("0.00001207", "200")],
+        bids=[("0.00001204", "1200"), ("0.00001203", "2000")],
+        asks=[("0.00001206", "1200"), ("0.00001207", "2000")],
     )
 
     # 2) 对照拦截案例 A: FAKE — 两所同名异币，现货指数价差 40% (> 1.5% 被 G1 拦截)

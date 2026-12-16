@@ -8,8 +8,8 @@ storage:
   redis_key_prefix: "arb_scanner:strategy"
 
 capital_and_slots:
-  # 可选预设档位: 1000 / 5000 / 10000 (默认主基准) / 50000
-  total_capital_usd: 10000.0
+  # 可选预设档位: 1000 (当前迷你实盘档) / 5000 / 10000 / 50000
+  total_capital_usd: 1000.0
   max_positions: 5
   effective_leverage: 1.0          # 真实单腿有效杠杆严格锁定 1.0x
   exchange_nominal_leverage: 2     # 交易所接口表观杠杆设 2x 防开仓拒单，逐仓保证金按 1.0x 锁定
@@ -17,7 +17,7 @@ capital_and_slots:
 
 liquidity_and_blacklist:
   # 按总本金匹配: 1kU->500000 | 5kU~10kU->1000000 | 50kU->5000000
-  min_24h_qvol_usd: 1000000.0
+  min_24h_qvol_usd: 500000.0
   min_top10_depth_mult: 5.0        # Orderbook 前 10 档挂单厚度 >= 5 * single_leg_usd
   max_index_price_diff_pct: 1.50   # 两所现货指数价最大允许偏差 (%)，防同名异币
   max_coin_lot_mismatch_pct: 1.00  # 双腿凑整后底层币数量最大允许误差 (%)
