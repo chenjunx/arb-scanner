@@ -1271,8 +1271,10 @@ impl OrderStreamSource for MockOrderStream {
         let _ = ready_tx.send(());
         let join = tokio::spawn(async move {
             while let Some(update) = self.rx.recv().await {
-                // 让 ExecutionService 先把 exchange_order_id 写回 store、并发出 Accepted 事件。
-                tokio::task::yield_now().await;
+                // 多线程 Tokio runtime 下 yield_now 只让出当前 worker，不足以保证另一线程上的
+                // ExecutionService 先完成 exchange_order_id 回写与 Accepted 事件发布；
+                // 延迟 5ms 模拟真实交易所“REST 受理返回 -> 私有 WS 成交通知”的因果顺序。
+                tokio::time::sleep(Duration::from_millis(5)).await;
                 order_manager.handle_exchange_update(update).await;
             }
         });
