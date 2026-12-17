@@ -21,7 +21,9 @@ use crate::types::{Symbol, Venue};
 
 use super::OrderProvider;
 use super::contract_size::ContractSizeCache;
-use super::types::{LimitOrderRequest, MarketOrderRequest, OrderAmount, OrderResult, OrderSide, OrderStatus};
+use super::types::{
+    LimitIocOrderRequest, LimitOrderRequest, MarketOrderRequest, OrderAmount, OrderResult, OrderSide, OrderStatus,
+};
 
 const HOST: &str = "https://api.gateio.ws";
 const API_PREFIX: &str = "/api/v4";
@@ -98,6 +100,19 @@ impl GateFuturesOrderProvider {
         let text = self.signed_request(reqwest::Method::GET, "/futures/usdt/account_book", &query, None).await?;
         parse_funding_history(&text, symbol, start_time_ms)
     }
+
+    /// `GET /futures/usdt/my_trades?contract=&order=` 按订单号查逐笔成交明细，汇总
+    /// 真实 USDT 手续费。仅在 `query_order` 发现订单已有成交时调用；失败不影响
+    /// `query_order` 返回订单状态本身。
+    async fn query_order_fee(
+        &self,
+        symbol: &Symbol,
+        exchange_order_id: &str,
+    ) -> anyhow::Result<(Option<Decimal>, Option<String>)> {
+        let query = format!("contract={}&order={exchange_order_id}", gate_contract(symbol));
+        let text = self.signed_request(reqwest::Method::GET, "/futures/usdt/my_trades", &query, None).await?;
+        parse_my_trades_fee(&text, exchange_order_id)
+    }
 }
 
 async fn signed_request(
@@ -140,8 +155,24 @@ impl OrderProvider for GateFuturesOrderProvider {
             anyhow::bail!("{} does not support quote-amount market orders", self.venue());
         };
         let contracts = self.contract_sizes.to_contracts(&req.symbol, quantity).await?;
-        let body = build_market_order_body(&req.symbol, req.side, contracts, req.client_order_id.as_deref())
+        let body = build_market_order_body(&req.symbol, req.side, contracts, req.reduce_only, req.client_order_id.as_deref())
             .with_context(|| format!("{quantity} {} 换算成 {contracts} 张", req.symbol.base))?;
+        let text = self.signed_request(reqwest::Method::POST, "/futures/usdt/orders", "", Some(body)).await?;
+        self.contract_sizes.convert_result(&req.symbol, parse_order_response(&text)?).await
+    }
+
+    /// `POST /futures/usdt/orders`，限价 IOC 单 = 正常 `price` + `tif: "ioc"`。
+    async fn place_limit_ioc_order_raw(&self, req: &LimitIocOrderRequest) -> anyhow::Result<OrderResult> {
+        let contracts = self.contract_sizes.to_contracts(&req.symbol, req.quantity).await?;
+        let body = build_limit_ioc_order_body(
+            &req.symbol,
+            req.side,
+            contracts,
+            req.price,
+            req.reduce_only,
+            req.client_order_id.as_deref(),
+        )
+        .with_context(|| format!("{} {} 换算成 {contracts} 张", req.quantity, req.symbol.base))?;
         let text = self.signed_request(reqwest::Method::POST, "/futures/usdt/orders", "", Some(body)).await?;
         self.contract_sizes.convert_result(&req.symbol, parse_order_response(&text)?).await
     }
@@ -150,8 +181,16 @@ impl OrderProvider for GateFuturesOrderProvider {
     /// `post_only` 时 `tif: "poc"`。数量换算同市价单，价格不用换。
     async fn place_limit_order_raw(&self, req: &LimitOrderRequest) -> anyhow::Result<OrderResult> {
         let contracts = self.contract_sizes.to_contracts(&req.symbol, req.quantity).await?;
-        let body = build_limit_order_body(&req.symbol, req.side, contracts, req.price, req.post_only, req.client_order_id.as_deref())
-            .with_context(|| format!("{} {} 换算成 {contracts} 张", req.quantity, req.symbol.base))?;
+        let body = build_limit_order_body(
+            &req.symbol,
+            req.side,
+            contracts,
+            req.price,
+            req.post_only,
+            req.reduce_only,
+            req.client_order_id.as_deref(),
+        )
+        .with_context(|| format!("{} {} 换算成 {contracts} 张", req.quantity, req.symbol.base))?;
         let text = self.signed_request(reqwest::Method::POST, "/futures/usdt/orders", "", Some(body)).await?;
         self.contract_sizes.convert_result(&req.symbol, parse_order_response(&text)?).await
     }
@@ -165,10 +204,28 @@ impl OrderProvider for GateFuturesOrderProvider {
     }
 
     /// `GET /futures/usdt/orders/{id}`，合约订单号全局唯一；symbol 只用来把张数换成币数。
+    /// Gate 订单详情接口不带真实成交手续费，有成交时像 Binance 一样补查一次
+    /// `GET /futures/usdt/my_trades` 汇总真实 USDT 手续费。
     async fn query_order(&self, symbol: &Symbol, exchange_order_id: &str) -> anyhow::Result<OrderResult> {
         let path = format!("/futures/usdt/orders/{exchange_order_id}");
         let text = self.signed_request(reqwest::Method::GET, &path, "", None).await?;
-        self.contract_sizes.convert_result(symbol, parse_order_response(&text)?).await
+        let mut result = self.contract_sizes.convert_result(symbol, parse_order_response(&text)?).await?;
+
+        if result.fee.is_none() && result.filled_qty > Decimal::ZERO {
+            match self.query_order_fee(symbol, exchange_order_id).await {
+                Ok((fee, fee_asset)) => {
+                    result.fee = fee;
+                    result.fee_asset = fee_asset;
+                }
+                Err(err) => {
+                    warn!(
+                        "gate futures query_order: 补查 my_trades 手续费失败(order_id={exchange_order_id})，手续费留空交给估算兜底: {err:#}"
+                    );
+                }
+            }
+        }
+
+        Ok(result)
     }
 
     /// `GET /futures/usdt/positions/{contract}`：单向持仓模式下 `size` 是净持仓
@@ -238,6 +295,7 @@ fn build_market_order_body(
     symbol: &Symbol,
     side: OrderSide,
     quantity: Decimal,
+    reduce_only: bool,
     client_order_id: Option<&str>,
 ) -> anyhow::Result<serde_json::Value> {
     if quantity.fract() != Decimal::ZERO {
@@ -254,9 +312,29 @@ fn build_market_order_body(
         "price": "0",
         "tif": "ioc",
     });
+    if reduce_only {
+        body["reduce_only"] = serde_json::Value::Bool(true);
+    }
     if let Some(text) = gate_client_order_id(client_order_id) {
         body["text"] = serde_json::Value::String(text);
     }
+    Ok(body)
+}
+
+fn build_limit_ioc_order_body(
+    symbol: &Symbol,
+    side: OrderSide,
+    quantity: Decimal,
+    price: Decimal,
+    reduce_only: bool,
+    client_order_id: Option<&str>,
+) -> anyhow::Result<serde_json::Value> {
+    if price <= Decimal::ZERO {
+        anyhow::bail!("gate futures order price must be positive, got {price}");
+    }
+    let mut body = build_market_order_body(symbol, side, quantity, reduce_only, client_order_id)?;
+    body["price"] = serde_json::Value::String(price.normalize().to_string());
+    body["tif"] = serde_json::Value::String("ioc".to_string());
     Ok(body)
 }
 
@@ -266,12 +344,13 @@ fn build_limit_order_body(
     quantity: Decimal,
     price: Decimal,
     post_only: bool,
+    reduce_only: bool,
     client_order_id: Option<&str>,
 ) -> anyhow::Result<serde_json::Value> {
     if price <= Decimal::ZERO {
         anyhow::bail!("gate futures order price must be positive, got {price}");
     }
-    let mut body = build_market_order_body(symbol, side, quantity, client_order_id)?;
+    let mut body = build_market_order_body(symbol, side, quantity, reduce_only, client_order_id)?;
     body["price"] = serde_json::Value::String(price.normalize().to_string());
     body["tif"] = serde_json::Value::String(if post_only { "poc" } else { "gtc" }.to_string());
     Ok(body)
@@ -372,6 +451,55 @@ fn parse_order_response(text: &str) -> anyhow::Result<OrderResult> {
         fee: None,
         fee_asset: None,
     })
+}
+
+#[derive(Debug, Deserialize)]
+struct MyFuturesTradeEntry {
+    #[serde(default)]
+    order_id: Option<serde_json::Value>,
+    #[serde(default)]
+    fee: Option<Decimal>,
+    #[serde(default)]
+    point_fee: Option<Decimal>,
+}
+
+impl MyFuturesTradeEntry {
+    fn order_id_str(&self) -> Option<String> {
+        self.order_id.as_ref().map(|v| match v {
+            serde_json::Value::String(s) => s.clone(),
+            other => other.to_string(),
+        })
+    }
+}
+
+fn parse_my_trades_fee(text: &str, exchange_order_id: &str) -> anyhow::Result<(Option<Decimal>, Option<String>)> {
+    if let Ok(err) = serde_json::from_str::<GateErrorResponse>(text) {
+        anyhow::bail!("gate futures error {}: {}", err.label, err.message);
+    }
+    let trades: Vec<MyFuturesTradeEntry> = serde_json::from_str(text)
+        .with_context(|| format!("failed to parse gate futures my_trades response, raw body: {text}"))?;
+    let mut total = Decimal::ZERO;
+    let mut count = 0usize;
+    for t in trades {
+        if let Some(oid) = t.order_id_str()
+            && !oid.is_empty()
+            && oid != exchange_order_id
+        {
+            continue;
+        }
+        if let Some(pf) = t.point_fee.filter(|f| !f.is_zero()) {
+            warn!("gate futures order {exchange_order_id} my_trades point_fee={pf}: 点卡抵扣的手续费暂不入账");
+        }
+        if let Some(fee) = t.fee {
+            total += fee;
+            count += 1;
+        }
+    }
+    if count > 0 {
+        Ok((Some(total), Some("USDT".to_string())))
+    } else {
+        Ok((None, None))
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -724,38 +852,67 @@ mod tests {
     }
 
     #[test]
-    fn builds_market_order_body_with_signed_size() {
+    fn builds_market_order_body_with_signed_size_and_reduce_only() {
         let symbol = Symbol::new("PEPE", "USDT");
-        let buy = build_market_order_body(&symbol, OrderSide::Buy, Decimal::from(3), Some("cf-1-abcde")).unwrap();
+        let buy = build_market_order_body(&symbol, OrderSide::Buy, Decimal::from(3), false, Some("cf-1-abcde")).unwrap();
         assert_eq!(buy["contract"], "PEPE_USDT");
         assert_eq!(buy["size"], 3);
         assert_eq!(buy["price"], "0");
         assert_eq!(buy["tif"], "ioc");
         assert_eq!(buy["text"], "t-cf-1-abcde");
+        assert!(buy.get("reduce_only").is_none());
 
-        let sell = build_market_order_body(&symbol, OrderSide::Sell, Decimal::from(3), None).unwrap();
+        let sell = build_market_order_body(&symbol, OrderSide::Sell, Decimal::from(3), true, None).unwrap();
         assert_eq!(sell["size"], -3);
+        assert_eq!(sell["reduce_only"], true);
         assert!(sell.get("text").is_none());
     }
 
     #[test]
-    fn builds_limit_order_body_with_post_only() {
+    fn builds_limit_and_ioc_order_bodies_with_post_only_and_reduce_only() {
         let symbol = Symbol::new("PEPE", "USDT");
-        let gtc = build_limit_order_body(&symbol, OrderSide::Buy, d("3"), d("0.0000120"), false, None).unwrap();
+        let gtc = build_limit_order_body(&symbol, OrderSide::Buy, d("3"), d("0.0000120"), false, false, None).unwrap();
         assert_eq!(gtc["tif"], "gtc");
         assert_eq!(gtc["price"], "0.000012");
         assert_eq!(gtc["size"], 3);
-        let poc = build_limit_order_body(&symbol, OrderSide::Sell, d("3"), d("1"), true, None).unwrap();
+        assert!(gtc.get("reduce_only").is_none());
+
+        let poc = build_limit_order_body(&symbol, OrderSide::Sell, d("3"), d("1"), true, true, None).unwrap();
         assert_eq!(poc["tif"], "poc");
         assert_eq!(poc["size"], -3);
-        assert!(build_limit_order_body(&symbol, OrderSide::Buy, d("3"), d("0"), false, None).is_err());
+        assert_eq!(poc["reduce_only"], true);
+
+        let ioc = build_limit_ioc_order_body(&symbol, OrderSide::Buy, d("5"), d("0.25"), true, Some("ioc1")).unwrap();
+        assert_eq!(ioc["tif"], "ioc");
+        assert_eq!(ioc["price"], "0.25");
+        assert_eq!(ioc["size"], 5);
+        assert_eq!(ioc["reduce_only"], true);
+
+        assert!(build_limit_order_body(&symbol, OrderSide::Buy, d("3"), d("0"), false, false, None).is_err());
+        assert!(build_limit_ioc_order_body(&symbol, OrderSide::Buy, d("3"), d("0"), false, None).is_err());
     }
 
     #[test]
     fn market_order_body_rejects_fractional_contracts() {
-        let err = build_market_order_body(&Symbol::new("PEPE", "USDT"), OrderSide::Buy, "1.5".parse().unwrap(), None)
+        let err = build_market_order_body(&Symbol::new("PEPE", "USDT"), OrderSide::Buy, "1.5".parse().unwrap(), false, None)
             .unwrap_err();
         assert!(err.to_string().contains("whole contracts"));
+    }
+
+    #[test]
+    fn parses_my_trades_fee_summing_matching_order() {
+        let text = r#"[
+            {"id":1,"order_id":"15675394","contract":"PEPE_USDT","size":-2,"price":"0.000004","role":"taker","fee":"0.004","point_fee":"0"},
+            {"id":2,"order_id":15675394,"contract":"PEPE_USDT","size":-1,"price":"0.000004","role":"taker","fee":"0.002","point_fee":"0"},
+            {"id":3,"order_id":"99999999","contract":"PEPE_USDT","size":-1,"price":"0.000004","role":"taker","fee":"0.500","point_fee":"0"}
+        ]"#;
+        let (fee, asset) = parse_my_trades_fee(text, "15675394").unwrap();
+        assert_eq!(fee, Some(d("0.006")));
+        assert_eq!(asset.as_deref(), Some("USDT"));
+
+        let (empty_fee, empty_asset) = parse_my_trades_fee("[]", "15675394").unwrap();
+        assert_eq!(empty_fee, None);
+        assert_eq!(empty_asset, None);
     }
 
     #[test]

@@ -515,7 +515,18 @@ impl CrossExchangeStrategy {
         );
         drop(pending);
 
-        self.submit_limit_order(execution.secondary_trade_venue.clone(), symbol, secondary_side, qty, price, true, Some(client_order_id), None, None);
+        self.submit_limit_order(
+            execution.secondary_trade_venue.clone(),
+            symbol,
+            secondary_side,
+            qty,
+            price,
+            true,
+            false,
+            Some(client_order_id),
+            None,
+            None,
+        );
     }
 
     /// 副交易所挂单成交后的对冲：在 Binance Spot 下市价单对冲。跟
@@ -562,6 +573,7 @@ impl CrossExchangeStrategy {
             symbol,
             hedge_side,
             OrderAmount::Base(hedge_qty),
+            false,
             Some(hedge_client_order_id),
             None,
             None,

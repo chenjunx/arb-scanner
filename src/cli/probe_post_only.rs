@@ -123,6 +123,7 @@ pub async fn run(args: ProbePostOnlyArgs) -> anyhow::Result<()> {
         price: args.price,
         client_order_id: Some(client_order_id),
         post_only: true,
+        reduce_only: false,
         dry_run: false,
     };
     println!("[request] venue={} {req:?}", args.venue);

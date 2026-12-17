@@ -115,6 +115,9 @@ impl OrderProvider for BinanceOrderProvider {
     }
 
     async fn place_market_order_raw(&self, req: &MarketOrderRequest) -> anyhow::Result<OrderResult> {
+        if req.reduce_only {
+            anyhow::bail!("{} (spot) does not support reduce_only orders", self.venue());
+        }
         let mut params = vec![
             ("symbol".to_string(), binance_symbol(&req.symbol)),
             ("side".to_string(), map_side(req.side).to_string()),
@@ -132,6 +135,9 @@ impl OrderProvider for BinanceOrderProvider {
     }
 
     async fn place_limit_ioc_order_raw(&self, req: &LimitIocOrderRequest) -> anyhow::Result<OrderResult> {
+        if req.reduce_only {
+            anyhow::bail!("{} (spot) does not support reduce_only orders", self.venue());
+        }
         let mut params = vec![
             ("symbol".to_string(), binance_symbol(&req.symbol)),
             ("side".to_string(), map_side(req.side).to_string()),
@@ -148,6 +154,9 @@ impl OrderProvider for BinanceOrderProvider {
     }
 
     async fn place_limit_order_raw(&self, req: &LimitOrderRequest) -> anyhow::Result<OrderResult> {
+        if req.reduce_only {
+            anyhow::bail!("{} (spot) does not support reduce_only orders", self.venue());
+        }
         let mut params = build_limit_order_params(req);
         if let Some(client_order_id) = &req.client_order_id {
             params.push(("newClientOrderId".to_string(), client_order_id.clone()));
@@ -739,6 +748,7 @@ mod tests {
     fn limit_req(post_only: bool) -> LimitOrderRequest {
         LimitOrderRequest {
             post_only,
+            reduce_only: false,
             symbol: Symbol::new("BTC", "USDT"),
             side: OrderSide::Buy,
             quantity: Decimal::new(1, 2),

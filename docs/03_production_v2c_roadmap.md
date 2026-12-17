@@ -12,8 +12,8 @@
 | :---: | :---: | :--- | :---: | :--- |
 | **Step 1** | 策略扫描 | **全市场只读套利信号扫描器** | ✅ **已完成** | 纯公开接口并发扫四所 3,000+ 配对、`G1~G7` 漏斗、乘数剥离与等币量凑整输出（零下单） |
 | **Step 2** | 模拟闭环 | **独立策略 Redis 账本 + Shadow 影子模拟盘** | ✅ **已完成（线上观察中）** | 独立命名空间 `arb_scanner:strategy:...`、盘口 VWAP 模拟开平仓、真实结算计租、`P2/P3/P4` 退出归因 |
-| **Step 3** | **纯基建 1** | **Rust 合约订单网关基建补齐** | ⏳ **待开始（下一步）** | 四所 `reduce_only` 透传、四所 `LimitIoc`、Binance 动态成交流解析、REST 查单回补与真实手续费暴露（**零改动策略逻辑**） |
-| **Step 4** | **纯基建 2** | **四所合约账户、逐仓保证金与账单基建** | ⏳ 待开始 | `PerpAccountProvider`（余额、逐仓保证金/强平价/风险度、单向模式核验、设逐仓 `2x` & 补保证金、签名资金费流水）+ 账户自检脚本 |
+| **Step 3** | **纯基建 1** | **Rust 合约订单网关基建补齐** | ✅ **已完成** | 四所 `reduce_only` 透传、四所 `LimitIoc`、Binance 动态成交流解析、REST 查单回补与真实手续费暴露（**零改动策略逻辑**） |
+| **Step 4** | **纯基建 2** | **四所合约账户、逐仓保证金与账单基建** | ⏳ **待开始（下一步）** | `PerpAccountProvider`（余额、逐仓保证金/强平价/风险度、单向模式核验、设逐仓 `2x` & 补保证金、签名资金费流水）+ 账户自检脚本 |
 | **Step 5** | **纯基建 3** | **运行时动态 WS 盘口引擎 + IM 告警通道基建** | ⏳ 待开始 | `ArbitrageEngine` + 四所 `FuturesSource` 运行期动态增删 Top 20 WS 盘口订阅、`LinkHealth` 鲜活度暴露、飞书/TG/钉钉通知客户端 |
 | **Step 6** | 策略+实盘 | **观察期总结调优 + `double_taker` 实盘闭环** | ⏳ 待观察后推进 | 落地模拟盘观察期调优（如 `OPT-01`）+ 串联 Step 3~5 基建上线 `DoubleTakerDriver`、`P0/P1` 实盘防爆、1s 回滚与 3% 回撤断路器 |
 | **Step 7** | 旗舰执行 | **`maker_taker` 一挂一吃实盘执行状态机** | ⏳ 待观察后推进 | 薄腿 `Post-Only` 挂单 + 满 `$15` 增量对冲 + `500ms` 基差 `< 0%` / `20s` 超时撤单残差清洗 + 大单拆分 |
@@ -42,16 +42,16 @@
 
 ---
 
-### ⏳ Step 3（纯基建 1 — 下一步）：Rust 合约订单网关基建补齐（不触碰当前 Shadow 策略逻辑）
-- [ ] **四所下单请求与网关透传 `reduce_only: bool`**：在 `MarketOrderRequest` / `LimitIocOrderRequest` / `LimitOrderRequest` / `OrderRequest`（带 `#[serde(default)]` 兼容旧 Redis 记录）及 `Strategy` trait 新增 `reduce_only` 参数支持（遵循 `CLAUDE.md`），透传 Binance (`reduceOnly`)、OKX (`reduceOnly`)、Gate (`reduce_only`)、Bitget (`reduceOnly: "YES"`)
-- [ ] **补齐 OKX / Gate / Bitget 永续 `LimitIoc`（限价 IOC）下单实现**：对齐 Binance 已有能力，支持带滑点保护上限的 IOC 吃单
-- [ ] **修复 `BinanceFuturesUserDataStream` 动态合约成交解析**：当收到未在启动静态列表预注册的 USDT 永续合约私有 WS 成交回报时，自动还原为 `Symbol::new(base, "USDT")`
-- [ ] **主动 REST 查单对账与订单真实手续费暴露**：在 `OrderManager` / `StrategyContext` 暴露按单主动 REST 查单回补接口（`reconcile_order`）并将交易所回报的真实手续费 `fee` / `fee_asset` 暴露到 `PyOrder` / `PyOrderEvent`
-- [ ] **PyO3 与 `MockRunner` 订单基建同步更新**：`StrategyContext` 下单方法支持 `reduce_only: bool = False`，`MockRunner` 记录并校验 `reduce_only` 行为，补齐 Rust + Python 离线单测
+### ✅ Step 3（纯基建 1）：Rust 合约订单网关基建补齐（已完成，零触碰 Shadow 策略逻辑）
+- [x] **四所下单请求与网关透传 `reduce_only: bool`**：在 `MarketOrderRequest` / `LimitIocOrderRequest` / `LimitOrderRequest` / `OrderRequest`（带 `#[serde(default)]` 兼容旧 Redis 记录）及 `Strategy` trait 新增 `reduce_only` 参数支持（遵循 `CLAUDE.md`），透传 Binance (`reduceOnly`)、OKX (`reduceOnly`)、Gate (`reduce_only`)、Bitget (`reduceOnly: "YES"`)，现货网关对 `reduce_only=true` 报错防误用，`RiskService` 对 `reduce_only=true` 豁免链路/仓位/失衡限额
+- [x] **补齐 OKX / Gate / Bitget 永续 `LimitIoc`（限价 IOC）下单实现**：对齐 Binance 已有能力，支持带滑点保护上限的 IOC 吃单
+- [x] **修复 `BinanceFuturesUserDataStream` 动态合约成交解析**：当收到未在启动静态列表预注册的 USDT 永续合约私有 WS 成交回报时，自动还原为 `Symbol::new(base, "USDT")`
+- [x] **主动 REST 查单对账与订单真实手续费暴露**：补齐 OKX / Gate（`my_trades` 汇总） / Bitget 的 REST `query_order` 累计真实手续费解析，在 `OrderManager` / `StrategyContext` 暴露具备防双倍扣费保护的主动查单回补接口（`reconcile_order`），扩展 CLI `reconcile-order` 支持四所合约，并将订单累计真实手续费 `fee` / `fee_asset` 暴露到 `PyOrder` / `PyOrderEvent`
+- [x] **PyO3 与 `MockRunner` 订单基建同步更新**：`StrategyContext` 下单方法支持 `reduce_only: bool = False`，`MockRunner` 模拟单向持仓严格校验 `reduce_only`、模拟成交手续费与 WS 丢包 REST 查单回补（Rust 631 项 + `pytest` 16 项单测全绿）
 
 ---
 
-### ⏳ Step 4（纯基建 2）：四所合约账户、逐仓保证金与资金费账单基建（不触碰当前 Shadow 策略逻辑）
+### ⏳ Step 4（纯基建 2 — 下一步）：四所合约账户、逐仓保证金与资金费账单基建（不触碰当前 Shadow 策略逻辑）
 - [ ] **新增独立的 `accounting::PerpAccountProvider` trait**：不污染现货共用的 `OrderProvider`，统一封装四所永续合约账户管理接口
 - [ ] **四所合约账户余额与逐仓持仓详情查询**：实现 `perp_account_balance()`（总净值、可用 USDT、未实现盈亏）与 `perp_positions()`（批量返回持仓数量、均价、标记价、逐仓保证金 `isolated_margin`、强平价 `liquidation_price`、维持保证金风险度 `margin_ratio`、保证金模式）
 - [ ] **四所 Pre-Flight 账户模式核验与逐仓保证金调节 API**：实现单向持仓模式核验 `verify_one_way_mode()`、单合约设逐仓 + 表观杠杆 `prepare_isolated_symbol(symbol, leverage)`、以及逐仓保证金追补 `adjust_isolated_margin(symbol, amount)`

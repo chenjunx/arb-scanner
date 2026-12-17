@@ -138,49 +138,19 @@ impl OrderProvider for BinanceFuturesOrderProvider {
     }
 
     async fn place_market_order_raw(&self, req: &MarketOrderRequest) -> anyhow::Result<OrderResult> {
-        let OrderAmount::Base(quantity) = req.amount else {
-            anyhow::bail!("{} does not support quote-amount market orders", self.venue());
-        };
-        let mut params = vec![
-            ("symbol".to_string(), binance_symbol(&req.symbol)),
-            ("side".to_string(), map_side(req.side).to_string()),
-            ("type".to_string(), "MARKET".to_string()),
-            ("quantity".to_string(), quantity.to_string()),
-            // 默认 MARKET 单只同步返回 ACK(无成交信息)，必须显式要求 RESULT
-            // 才能在下单响应里同步拿到 avgPrice/executedQty。
-            ("newOrderRespType".to_string(), "RESULT".to_string()),
-        ];
-        if let Some(client_order_id) = &req.client_order_id {
-            params.push(("newClientOrderId".to_string(), client_order_id.clone()));
-        }
+        let params = build_market_order_params(req, self.venue())?;
         let text = self.signed_request(reqwest::Method::POST, "/fapi/v1/order", params).await?;
         parse_order_response(&text)
     }
 
     async fn place_limit_ioc_order_raw(&self, req: &LimitIocOrderRequest) -> anyhow::Result<OrderResult> {
-        let mut params = vec![
-            ("symbol".to_string(), binance_symbol(&req.symbol)),
-            ("side".to_string(), map_side(req.side).to_string()),
-            ("type".to_string(), "LIMIT".to_string()),
-            ("timeInForce".to_string(), "IOC".to_string()),
-            ("quantity".to_string(), req.quantity.to_string()),
-            ("price".to_string(), req.price.to_string()),
-            // 默认 LIMIT 单只同步返回 ACK(无成交信息)，和市价单一样必须显式
-            // 要求 RESULT 才能在下单响应里同步拿到 avgPrice/executedQty。
-            ("newOrderRespType".to_string(), "RESULT".to_string()),
-        ];
-        if let Some(client_order_id) = &req.client_order_id {
-            params.push(("newClientOrderId".to_string(), client_order_id.clone()));
-        }
+        let params = build_limit_ioc_order_params(req);
         let text = self.signed_request(reqwest::Method::POST, "/fapi/v1/order", params).await?;
         parse_order_response(&text)
     }
 
     async fn place_limit_order_raw(&self, req: &LimitOrderRequest) -> anyhow::Result<OrderResult> {
-        let mut params = build_limit_order_params(req);
-        if let Some(client_order_id) = &req.client_order_id {
-            params.push(("newClientOrderId".to_string(), client_order_id.clone()));
-        }
+        let params = build_limit_order_params(req);
         let text = self.signed_request(reqwest::Method::POST, "/fapi/v1/order", params).await?;
         parse_order_response(&text)
     }
@@ -504,9 +474,52 @@ fn map_side(side: OrderSide) -> &'static str {
     }
 }
 
+fn build_market_order_params(req: &MarketOrderRequest, venue: Venue) -> anyhow::Result<Vec<(String, String)>> {
+    let OrderAmount::Base(quantity) = req.amount else {
+        anyhow::bail!("{venue} does not support quote-amount market orders");
+    };
+    let mut params = vec![
+        ("symbol".to_string(), binance_symbol(&req.symbol)),
+        ("side".to_string(), map_side(req.side).to_string()),
+        ("type".to_string(), "MARKET".to_string()),
+        ("quantity".to_string(), quantity.to_string()),
+        // 默认 MARKET 单只同步返回 ACK(无成交信息)，必须显式要求 RESULT
+        // 才能在下单响应里同步拿到 avgPrice/executedQty。
+        ("newOrderRespType".to_string(), "RESULT".to_string()),
+    ];
+    if req.reduce_only {
+        params.push(("reduceOnly".to_string(), "true".to_string()));
+    }
+    if let Some(client_order_id) = &req.client_order_id {
+        params.push(("newClientOrderId".to_string(), client_order_id.clone()));
+    }
+    Ok(params)
+}
+
+fn build_limit_ioc_order_params(req: &LimitIocOrderRequest) -> Vec<(String, String)> {
+    let mut params = vec![
+        ("symbol".to_string(), binance_symbol(&req.symbol)),
+        ("side".to_string(), map_side(req.side).to_string()),
+        ("type".to_string(), "LIMIT".to_string()),
+        ("timeInForce".to_string(), "IOC".to_string()),
+        ("quantity".to_string(), req.quantity.to_string()),
+        ("price".to_string(), req.price.to_string()),
+        // 默认 LIMIT 单只同步返回 ACK(无成交信息)，和市价单一样必须显式
+        // 要求 RESULT 才能在下单响应里同步拿到 avgPrice/executedQty。
+        ("newOrderRespType".to_string(), "RESULT".to_string()),
+    ];
+    if req.reduce_only {
+        params.push(("reduceOnly".to_string(), "true".to_string()));
+    }
+    if let Some(client_order_id) = &req.client_order_id {
+        params.push(("newClientOrderId".to_string(), client_order_id.clone()));
+    }
+    params
+}
+
 /// 普通限价单参数。`post_only` 在合约上用 `timeInForce=GTX`(Good-Till-Crossing)。
 fn build_limit_order_params(req: &LimitOrderRequest) -> Vec<(String, String)> {
-    vec![
+    let mut params = vec![
         ("symbol".to_string(), binance_symbol(&req.symbol)),
         ("side".to_string(), map_side(req.side).to_string()),
         ("type".to_string(), "LIMIT".to_string()),
@@ -516,7 +529,14 @@ fn build_limit_order_params(req: &LimitOrderRequest) -> Vec<(String, String)> {
         // 默认 LIMIT 单只同步返回 ACK(无成交信息)，和市价单一样必须显式
         // 要求 RESULT 才能在下单响应里同步拿到 avgPrice/executedQty。
         ("newOrderRespType".to_string(), "RESULT".to_string()),
-    ]
+    ];
+    if req.reduce_only {
+        params.push(("reduceOnly".to_string(), "true".to_string()));
+    }
+    if let Some(client_order_id) = &req.client_order_id {
+        params.push(("newClientOrderId".to_string(), client_order_id.clone()));
+    }
+    params
 }
 
 /// 限价 IOC 单未成交部分被撤销后，终态是 `"EXPIRED"`(不是 `"CANCELED"`)，
@@ -617,7 +637,14 @@ fn parse_order_trade_update(
         }
     };
     let order = event.order;
-    let Some(symbol) = symbol_map.get(&order.symbol) else {
+    let symbol = symbol_map.get(&order.symbol).cloned().or_else(|| {
+        order
+            .symbol
+            .strip_suffix("USDT")
+            .filter(|base| !base.is_empty())
+            .map(|base| Symbol::new(base, "USDT"))
+    });
+    let Some(symbol) = symbol else {
         warn!("binance futures user data stream: unmapped symbol {}, dropping update", order.symbol);
         return None;
     };
@@ -788,19 +815,52 @@ mod tests {
     use super::*;
 
     #[test]
-    fn limit_order_params_use_gtx_for_post_only() {
-        let req = |post_only| LimitOrderRequest {
+    fn limit_order_params_use_gtx_for_post_only_and_pass_reduce_only() {
+        let req = |post_only, reduce_only| LimitOrderRequest {
             post_only,
+            reduce_only,
             symbol: Symbol::new("BTC", "USDT"),
             side: OrderSide::Buy,
             quantity: Decimal::new(1, 2),
             price: Decimal::new(100, 0),
-            client_order_id: None,
+            client_order_id: Some("cid-1".to_string()),
             dry_run: false,
         };
-        let tif = |p: Vec<(String, String)>| p.into_iter().find(|(k, _)| k == "timeInForce").map(|(_, v)| v);
-        assert_eq!(tif(build_limit_order_params(&req(false))).as_deref(), Some("GTC"));
-        assert_eq!(tif(build_limit_order_params(&req(true))).as_deref(), Some("GTX"));
+        let get = |p: &[(String, String)], key: &str| p.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone());
+        let gtc = build_limit_order_params(&req(false, false));
+        assert_eq!(get(&gtc, "timeInForce").as_deref(), Some("GTC"));
+        assert_eq!(get(&gtc, "reduceOnly"), None);
+        assert_eq!(get(&gtc, "newClientOrderId").as_deref(), Some("cid-1"));
+
+        let gtx_ro = build_limit_order_params(&req(true, true));
+        assert_eq!(get(&gtx_ro, "timeInForce").as_deref(), Some("GTX"));
+        assert_eq!(get(&gtx_ro, "reduceOnly").as_deref(), Some("true"));
+
+        let mkt = build_market_order_params(
+            &MarketOrderRequest {
+                symbol: Symbol::new("BTC", "USDT"),
+                side: OrderSide::Sell,
+                amount: OrderAmount::Base(Decimal::ONE),
+                client_order_id: None,
+                reduce_only: true,
+                dry_run: false,
+            },
+            Venue::new("binance_futures"),
+        )
+        .unwrap();
+        assert_eq!(get(&mkt, "reduceOnly").as_deref(), Some("true"));
+
+        let ioc = build_limit_ioc_order_params(&LimitIocOrderRequest {
+            symbol: Symbol::new("BTC", "USDT"),
+            side: OrderSide::Sell,
+            quantity: Decimal::ONE,
+            price: Decimal::from(100),
+            client_order_id: None,
+            reduce_only: true,
+            dry_run: false,
+        });
+        assert_eq!(get(&ioc, "timeInForce").as_deref(), Some("IOC"));
+        assert_eq!(get(&ioc, "reduceOnly").as_deref(), Some("true"));
     }
     use ring::rand::SystemRandom;
     use ring::signature::{KeyPair, UnparsedPublicKey};
@@ -1122,25 +1182,43 @@ mod tests {
     }
 
     #[test]
-    fn ignores_order_trade_update_for_unmapped_symbol() {
+    fn dynamically_resolves_unregistered_usdt_symbol_and_ignores_non_usdt_unmapped() {
         let venue = Venue::new("binance_futures");
         let map = map_with(Symbol::new("ETH", "USDT"));
-        let text = r#"{
+        let usdt_text = r#"{
             "e": "ORDER_TRADE_UPDATE",
             "E": 1700000000123,
             "o": {
-                "s": "BTCUSDT",
+                "s": "1000PEPEUSDT",
                 "c": "ORD-000000000001",
                 "S": "SELL",
                 "o": "MARKET",
                 "X": "PARTIALLY_FILLED",
                 "i": 123456,
-                "z": "0.40000000",
-                "ap": "40000",
-                "l": "0.40000000"
+                "z": "100",
+                "ap": "0.012",
+                "l": "100"
             }
         }"#;
-        assert!(parse_order_trade_update(text, &venue, &map).is_none());
+        let update = parse_order_trade_update(usdt_text, &venue, &map).expect("should dynamically resolve USDT symbol");
+        assert_eq!(update.symbol, Some(Symbol::new("1000PEPE", "USDT")));
+
+        let non_usdt_text = r#"{
+            "e": "ORDER_TRADE_UPDATE",
+            "E": 1700000000123,
+            "o": {
+                "s": "BTCUSDC",
+                "c": "ORD-000000000002",
+                "S": "SELL",
+                "o": "MARKET",
+                "X": "FILLED",
+                "i": 123457,
+                "z": "0.1",
+                "ap": "60000",
+                "l": "0.1"
+            }
+        }"#;
+        assert!(parse_order_trade_update(non_usdt_text, &venue, &map).is_none());
     }
 
     #[test]

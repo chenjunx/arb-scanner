@@ -98,18 +98,27 @@ impl OrderProvider for GateOrderProvider {
     }
 
     async fn place_market_order_raw(&self, req: &MarketOrderRequest) -> anyhow::Result<OrderResult> {
+        if req.reduce_only {
+            anyhow::bail!("{} (spot) does not support reduce_only orders", self.venue());
+        }
         let body = build_market_order_body(&req.symbol, req.side, req.amount, req.client_order_id.as_deref())?;
         let text = self.signed_request(reqwest::Method::POST, "/spot/orders", &[], Some(body)).await?;
         parse_order_response(&text)
     }
 
     async fn place_limit_ioc_order_raw(&self, req: &LimitIocOrderRequest) -> anyhow::Result<OrderResult> {
+        if req.reduce_only {
+            anyhow::bail!("{} (spot) does not support reduce_only orders", self.venue());
+        }
         let body = build_limit_ioc_order_body(&req.symbol, req.side, req.quantity, req.price, req.client_order_id.as_deref());
         let text = self.signed_request(reqwest::Method::POST, "/spot/orders", &[], Some(body)).await?;
         parse_order_response(&text)
     }
 
     async fn place_limit_order_raw(&self, req: &LimitOrderRequest) -> anyhow::Result<OrderResult> {
+        if req.reduce_only {
+            anyhow::bail!("{} (spot) does not support reduce_only orders", self.venue());
+        }
         let body = build_limit_order_body(&req.symbol, req.side, req.quantity, req.price, req.post_only, req.client_order_id.as_deref());
         let text = self.signed_request(reqwest::Method::POST, "/spot/orders", &[], Some(body)).await?;
         parse_order_response(&text)

@@ -21,7 +21,10 @@ use crate::order_manager::stream::{ExchangeOrderUpdate, OrderStreamSource};
 use crate::types::{Symbol, Venue};
 
 use super::OrderProvider;
-use super::types::{LimitOrderRequest, MarginMode, MarketOrderRequest, OrderAmount, OrderResult, OrderSide, OrderStatus};
+use super::types::{
+    LimitIocOrderRequest, LimitOrderRequest, MarginMode, MarketOrderRequest, OrderAmount, OrderResult, OrderSide,
+    OrderStatus,
+};
 
 const HOST: &str = "https://api.bitget.com";
 const WS_HOST: &str = "ws.bitget.com";
@@ -182,8 +185,29 @@ impl OrderProvider for BitgetFuturesOrderProvider {
         let OrderAmount::Base(quantity) = req.amount else {
             anyhow::bail!("{} does not support quote-amount market orders", self.venue());
         };
-        let body =
-            build_market_order_body(&req.symbol, req.side, quantity, self.margin_mode, req.client_order_id.as_deref())?;
+        let body = build_market_order_body(
+            &req.symbol,
+            req.side,
+            quantity,
+            self.margin_mode,
+            req.reduce_only,
+            req.client_order_id.as_deref(),
+        )?;
+        let text = self.signed_request(reqwest::Method::POST, "/api/v2/mix/order/place-order", &[], Some(body)).await?;
+        parse_place_order_response(&text)
+    }
+
+    /// `POST /api/v2/mix/order/place-order`，`orderType=limit`，`force=ioc`。
+    async fn place_limit_ioc_order_raw(&self, req: &LimitIocOrderRequest) -> anyhow::Result<OrderResult> {
+        let body = build_limit_ioc_order_body(
+            &req.symbol,
+            req.side,
+            req.quantity,
+            req.price,
+            self.margin_mode,
+            req.reduce_only,
+            req.client_order_id.as_deref(),
+        )?;
         let text = self.signed_request(reqwest::Method::POST, "/api/v2/mix/order/place-order", &[], Some(body)).await?;
         parse_place_order_response(&text)
     }
@@ -198,6 +222,7 @@ impl OrderProvider for BitgetFuturesOrderProvider {
             req.price,
             req.post_only,
             self.margin_mode,
+            req.reduce_only,
             req.client_order_id.as_deref(),
         )?;
         let text = self.signed_request(reqwest::Method::POST, "/api/v2/mix/order/place-order", &[], Some(body)).await?;
@@ -274,6 +299,7 @@ fn build_market_order_body(
     side: OrderSide,
     quantity: Decimal,
     margin_mode: MarginMode,
+    reduce_only: bool,
     client_order_id: Option<&str>,
 ) -> anyhow::Result<serde_json::Value> {
     if quantity <= Decimal::ZERO {
@@ -291,12 +317,35 @@ fn build_market_order_body(
         },
         "orderType": "market",
     });
+    if reduce_only {
+        body["reduceOnly"] = serde_json::Value::String("YES".to_string());
+    }
     if let Some(id) = client_order_id.filter(|id| !id.is_empty()) {
         body["clientOid"] = serde_json::Value::String(id.to_string());
     }
     Ok(body)
 }
 
+fn build_limit_ioc_order_body(
+    symbol: &Symbol,
+    side: OrderSide,
+    quantity: Decimal,
+    price: Decimal,
+    margin_mode: MarginMode,
+    reduce_only: bool,
+    client_order_id: Option<&str>,
+) -> anyhow::Result<serde_json::Value> {
+    if price <= Decimal::ZERO {
+        anyhow::bail!("bitget order price must be positive, got {price}");
+    }
+    let mut body = build_market_order_body(symbol, side, quantity, margin_mode, reduce_only, client_order_id)?;
+    body["orderType"] = serde_json::Value::String("limit".to_string());
+    body["price"] = serde_json::Value::String(price.normalize().to_string());
+    body["force"] = serde_json::Value::String("ioc".to_string());
+    Ok(body)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_limit_order_body(
     symbol: &Symbol,
     side: OrderSide,
@@ -304,12 +353,13 @@ fn build_limit_order_body(
     price: Decimal,
     post_only: bool,
     margin_mode: MarginMode,
+    reduce_only: bool,
     client_order_id: Option<&str>,
 ) -> anyhow::Result<serde_json::Value> {
     if price <= Decimal::ZERO {
         anyhow::bail!("bitget order price must be positive, got {price}");
     }
-    let mut body = build_market_order_body(symbol, side, quantity, margin_mode, client_order_id)?;
+    let mut body = build_market_order_body(symbol, side, quantity, margin_mode, reduce_only, client_order_id)?;
     body["orderType"] = serde_json::Value::String("limit".to_string());
     body["price"] = serde_json::Value::String(price.normalize().to_string());
     body["force"] = serde_json::Value::String(if post_only { "post_only" } else { "gtc" }.to_string());
@@ -361,18 +411,24 @@ struct OrderDetail {
     base_volume: String,
     #[serde(default)]
     price_avg: String,
+    /// 整单累计手续费（负数是扣费、正数是返佣）。
+    #[serde(default)]
+    fee: String,
 }
 
 fn parse_order_detail_response(text: &str) -> anyhow::Result<OrderResult> {
     let order: OrderDetail = parse_bitget_data(text, "order detail")?;
     let filled_qty = opt_decimal(&order.base_volume).unwrap_or(Decimal::ZERO);
+    let fee = opt_decimal(&order.fee)
+        .filter(|_| filled_qty > Decimal::ZERO)
+        .map(|f| -f);
     Ok(OrderResult {
         order_id: order.order_id,
         status: map_state(&order.state, filled_qty),
         filled_qty,
         avg_price: opt_decimal(&order.price_avg).filter(|p| *p > Decimal::ZERO),
-        fee: None,
-        fee_asset: None,
+        fee,
+        fee_asset: fee.map(|_| MARGIN_COIN.to_string()),
     })
 }
 
@@ -761,22 +817,35 @@ mod tests {
     }
 
     #[test]
-    fn builds_limit_order_body_with_post_only() {
+    fn builds_limit_and_ioc_order_bodies_with_post_only_and_reduce_only() {
         let symbol = Symbol::new("1000BONK", "USDT");
-        let gtc = build_limit_order_body(&symbol, OrderSide::Buy, Decimal::ONE, "0.0250".parse().unwrap(), false, MarginMode::Cross, None).unwrap();
+        let gtc = build_limit_order_body(&symbol, OrderSide::Buy, Decimal::ONE, "0.0250".parse().unwrap(), false, MarginMode::Cross, false, None).unwrap();
         assert_eq!(gtc["orderType"], "limit");
         assert_eq!(gtc["force"], "gtc");
         assert_eq!(gtc["price"], "0.025");
         assert_eq!(gtc["size"], "1");
-        let post_only = build_limit_order_body(&symbol, OrderSide::Sell, Decimal::ONE, Decimal::ONE, true, MarginMode::Cross, None).unwrap();
+        assert!(gtc.get("reduceOnly").is_none());
+
+        let post_only = build_limit_order_body(&symbol, OrderSide::Sell, Decimal::ONE, Decimal::ONE, true, MarginMode::Cross, true, None).unwrap();
         assert_eq!(post_only["force"], "post_only");
-        assert!(build_limit_order_body(&symbol, OrderSide::Buy, Decimal::ONE, Decimal::ZERO, false, MarginMode::Cross, None).is_err());
+        assert_eq!(post_only["reduceOnly"], "YES");
+
+        let ioc = build_limit_ioc_order_body(&symbol, OrderSide::Sell, Decimal::TWO, "0.05".parse().unwrap(), MarginMode::Isolated, true, Some("ioc1")).unwrap();
+        assert_eq!(ioc["orderType"], "limit");
+        assert_eq!(ioc["force"], "ioc");
+        assert_eq!(ioc["price"], "0.05");
+        assert_eq!(ioc["size"], "2");
+        assert_eq!(ioc["reduceOnly"], "YES");
+        assert_eq!(ioc["clientOid"], "ioc1");
+
+        assert!(build_limit_order_body(&symbol, OrderSide::Buy, Decimal::ONE, Decimal::ZERO, false, MarginMode::Cross, false, None).is_err());
+        assert!(build_limit_ioc_order_body(&symbol, OrderSide::Buy, Decimal::ONE, Decimal::ZERO, MarginMode::Cross, false, None).is_err());
     }
 
     #[test]
     fn builds_market_order_body() {
         let symbol = Symbol::new("1000BONK", "USDT");
-        let body = build_market_order_body(&symbol, OrderSide::Buy, "1200.0".parse().unwrap(), MarginMode::Cross, Some("cf1"))
+        let body = build_market_order_body(&symbol, OrderSide::Buy, "1200.0".parse().unwrap(), MarginMode::Cross, false, Some("cf1"))
             .unwrap();
         assert_eq!(body["symbol"], "1000BONKUSDT");
         assert_eq!(body["productType"], "USDT-FUTURES");
@@ -786,12 +855,14 @@ mod tests {
         assert_eq!(body["side"], "buy");
         assert_eq!(body["orderType"], "market");
         assert_eq!(body["clientOid"], "cf1");
+        assert!(body.get("reduceOnly").is_none());
 
-        let body = build_market_order_body(&symbol, OrderSide::Sell, Decimal::ONE, MarginMode::Isolated, None).unwrap();
+        let body = build_market_order_body(&symbol, OrderSide::Sell, Decimal::ONE, MarginMode::Isolated, true, None).unwrap();
         assert_eq!(body["marginMode"], "isolated");
         assert_eq!(body["side"], "sell");
+        assert_eq!(body["reduceOnly"], "YES");
         assert!(body.get("clientOid").is_none());
-        assert!(build_market_order_body(&symbol, OrderSide::Sell, Decimal::ZERO, MarginMode::Cross, None).is_err());
+        assert!(build_market_order_body(&symbol, OrderSide::Sell, Decimal::ZERO, MarginMode::Cross, false, None).is_err());
     }
 
     #[test]
@@ -808,17 +879,20 @@ mod tests {
 
     #[test]
     fn parses_order_detail() {
-        let text = r#"{"code":"00000","msg":"success","requestTime":1,"data":{"symbol":"BTCUSDT","size":"0.01","orderId":"1","clientOid":"cf1","baseVolume":"0.01","priceAvg":"27000.5","state":"filled","side":"buy"}}"#;
+        let text = r#"{"code":"00000","msg":"success","requestTime":1,"data":{"symbol":"BTCUSDT","size":"0.01","orderId":"1","clientOid":"cf1","baseVolume":"0.01","priceAvg":"27000.5","fee":"-0.162","state":"filled","side":"buy"}}"#;
         let result = parse_order_detail_response(text).unwrap();
         assert_eq!(result.order_id, "1");
         assert_eq!(result.status, OrderStatus::Filled);
         assert_eq!(result.filled_qty, "0.01".parse().unwrap());
         assert_eq!(result.avg_price, Some("27000.5".parse().unwrap()));
+        assert_eq!(result.fee, Some("0.162".parse().unwrap()));
+        assert_eq!(result.fee_asset.as_deref(), Some("USDT"));
 
-        let text = r#"{"code":"00000","msg":"success","requestTime":1,"data":{"orderId":"1","baseVolume":"0","priceAvg":"","state":"canceled"}}"#;
+        let text = r#"{"code":"00000","msg":"success","requestTime":1,"data":{"orderId":"1","baseVolume":"0","priceAvg":"","fee":"0","state":"canceled"}}"#;
         let result = parse_order_detail_response(text).unwrap();
         assert_eq!(result.status, OrderStatus::Expired);
         assert_eq!(result.avg_price, None);
+        assert_eq!(result.fee, None);
     }
 
     #[test]

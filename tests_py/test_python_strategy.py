@@ -186,3 +186,198 @@ def test_init_exception_aborts_engine_startup() -> None:
     runner = arb.MockRunner(venues=[arb.MockVenueConfig("binance", ["BTC/USDT"], tick_interval_ms=0)])
     with pytest.raises(RuntimeError, match="bad config in python init"):
         runner.run(BrokenInitStrategy())
+
+
+def test_reduce_only_validation_limit_ioc_and_fee_exposure() -> None:
+    terminal_events: dict[str, arb.PyOrderEvent] = {}
+    results: dict[str, object] = {}
+
+    class Step3OrderGatewayStrategy:
+        name = "pytest_step3_gateway"
+
+        def __init__(self) -> None:
+            self.phase = 0
+
+        def init(self, ctx: arb.StrategyContext) -> None:
+            ctx.subscribe_quote("gate", "ETH_USDT")
+
+        def on_quote(self, _ctx: arb.StrategyContext, _venue: str, _symbol: str, _quote: arb.PyQuote) -> None:
+            pass
+
+        def on_timer(self, ctx: arb.StrategyContext, _now_ms: int) -> None:
+            if self.phase == 0:
+                self.phase = 1
+                ctx.publish_mock_quote("gate", "ETH/USDT", bid="99.5", ask="100")
+                # 1) 空仓发 reduce_only=True 卖单 -> 必须被模拟交易所直接拒绝
+                ctx.submit_market_order(
+                    "gate",
+                    "ETH/USDT",
+                    "sell",
+                    base_qty="1",
+                    reduce_only=True,
+                    client_order_id="cid-ro-flat",
+                )
+                # 2) 未穿盘口的 LimitIoc 买单 (99 < ask 100) -> 自动过期 (expired)
+                ctx.submit_limit_ioc_order(
+                    "gate",
+                    "ETH/USDT",
+                    "buy",
+                    base_qty="1.5",
+                    price="99",
+                    client_order_id="cid-ioc-expire",
+                )
+                # 3) 可成交的 LimitIoc 买单 (100.5 >= ask 100) -> 以 ask=100 成交 1.5，taker 5bps 手续费 = 0.075 USDT
+                ctx.submit_limit_ioc_order(
+                    "gate",
+                    "ETH/USDT",
+                    "buy",
+                    base_qty="1.5",
+                    price="100.5",
+                    client_order_id="cid-ioc-fill",
+                )
+            elif self.phase == 1 and "cid-ioc-fill" in terminal_events:
+                self.phase = 2
+                # 4) 持有多头 1.5 时发超额 reduce_only 卖单 (2.0 > 1.5) -> 严格整单拒绝
+                ctx.submit_market_order(
+                    "gate",
+                    "ETH/USDT",
+                    "sell",
+                    base_qty="2.0",
+                    reduce_only=True,
+                    client_order_id="cid-ro-oversize",
+                )
+                # 5) 持有多头 1.5 时发等量 reduce_only LimitIoc 卖单 (99 <= bid 99.5) -> 正常平仓归零
+                ctx.submit_limit_ioc_order(
+                    "gate",
+                    "ETH/USDT",
+                    "sell",
+                    base_qty="1.5",
+                    price="99",
+                    reduce_only=True,
+                    client_order_id="cid-ro-close",
+                )
+
+        def on_order_event(self, ctx: arb.StrategyContext, event: arb.PyOrderEvent) -> None:
+            if event.is_terminal and event.client_order_id is not None:
+                terminal_events[event.client_order_id] = event
+                if len(terminal_events) >= 5:
+                    results["final_pos"] = ctx.local_position("gate", "ETH/USDT")
+                    results["fill_order"] = ctx.find_order_by_client_id("cid-ioc-fill")
+                    results["close_order"] = ctx.find_order_by_client_id("cid-ro-close")
+                    results["expire_order"] = ctx.find_order_by_client_id("cid-ioc-expire")
+                    results["ro_flat_order"] = ctx.find_order_by_client_id("cid-ro-flat")
+                    ctx.request_stop()
+
+    cfg = arb.MockVenueConfig("gate", ["ETH/USDT"], initial_mid="100", tick_interval_ms=0)
+    cfg.add_snapshot("ETH/USDT", mark_price="100", index_price="100", maker_bps="2", taker_bps="5")
+    runner = arb.MockRunner(venues=[cfg], timer_interval_ms=25, max_runtime_ms=3000)
+    runner.run(Step3OrderGatewayStrategy())
+
+    assert terminal_events["cid-ro-flat"].kind == "rejected_by_exchange"
+    assert "no long position to reduce" in (terminal_events["cid-ro-flat"].reason or "")
+    ro_flat_order = results["ro_flat_order"]
+    assert isinstance(ro_flat_order, arb.PyOrder)
+    assert ro_flat_order.reduce_only is True
+    assert ro_flat_order.status == "rejected"
+
+    expire_order = results["expire_order"]
+    assert isinstance(expire_order, arb.PyOrder)
+    assert expire_order.status == "expired"
+    assert expire_order.filled_qty == "0"
+    assert expire_order.fee is None
+
+    fill_ev = terminal_events["cid-ioc-fill"]
+    assert fill_ev.kind == "filled"
+    assert fill_ev.filled_qty == "1.5"
+    assert fill_ev.avg_price == "100"
+    assert fill_ev.fee == "0.075"
+    assert fill_ev.fee_asset == "USDT"
+    fill_order = results["fill_order"]
+    assert isinstance(fill_order, arb.PyOrder)
+    assert fill_order.reduce_only is False
+    assert fill_order.fee == "0.075"
+    assert fill_order.fee_asset == "USDT"
+
+    assert terminal_events["cid-ro-oversize"].kind == "rejected_by_exchange"
+    assert "exceeds long position" in (terminal_events["cid-ro-oversize"].reason or "")
+
+    close_ev = terminal_events["cid-ro-close"]
+    assert close_ev.kind == "filled"
+    close_order = results["close_order"]
+    assert isinstance(close_order, arb.PyOrder)
+    assert close_order.reduce_only is True
+    assert close_order.fee == "0.074625"  # 1.5 * 99.5 * 5 / 10000
+    assert results["final_pos"] == "0"
+
+
+def test_reconcile_order_recovers_dropped_ws_fill_and_fee_idempotently() -> None:
+    events_by_kind: list[str] = []
+    checks: dict[str, object] = {}
+
+    class ReconcileTestStrategy:
+        name = "pytest_reconcile"
+
+        def __init__(self) -> None:
+            self.submitted = False
+            self.reconciled = False
+
+        def init(self, ctx: arb.StrategyContext) -> None:
+            ctx.subscribe_quote("bitget", "BTCUSDT")
+
+        def on_quote(self, _ctx: arb.StrategyContext, _venue: str, _symbol: str, _quote: arb.PyQuote) -> None:
+            pass
+
+        def on_timer(self, ctx: arb.StrategyContext, _now_ms: int) -> None:
+            if not self.submitted:
+                self.submitted = True
+                ctx.publish_mock_quote("bitget", "BTC/USDT", bid="49990", ask="50000")
+                ctx.submit_market_order("bitget", "BTC/USDT", "buy", base_qty="0.2", client_order_id="cid-ws-dropped")
+                return
+
+            if not self.reconciled:
+                order = ctx.find_order_by_client_id("cid-ws-dropped")
+                if order is not None and order.exchange_order_id is not None:
+                    self.reconciled = True
+                    # 模拟 WS 丢包期间，本地订单仍卡在 new、本地持仓仍为 0
+                    checks["status_before"] = order.status
+                    checks["pos_before"] = ctx.local_position("bitget", "BTC/USDT")
+
+                    rec1 = ctx.reconcile_order("cid-ws-dropped")
+                    assert rec1 is not None
+                    checks["status_after_1"] = rec1.status
+                    checks["filled_after_1"] = rec1.filled_qty
+                    checks["avg_px_after_1"] = rec1.avg_price
+                    checks["fee_after_1"] = rec1.fee
+                    checks["fee_asset_after_1"] = rec1.fee_asset
+                    checks["pos_after_1"] = ctx.local_position("bitget", "BTC/USDT")
+
+                    # 重复调用 reconcile_order 必须完全幂等：不重发事件、不双倍记仓位和手续费
+                    rec2 = ctx.reconcile_order("cid-ws-dropped")
+                    assert rec2 is not None
+                    checks["fee_after_2"] = rec2.fee
+                    checks["pos_after_2"] = ctx.local_position("bitget", "BTC/USDT")
+                    checks["unknown_cid"] = ctx.reconcile_order("cid-does-not-exist")
+                    ctx.request_stop()
+
+        def on_order_event(self, _ctx: arb.StrategyContext, event: arb.PyOrderEvent) -> None:
+            events_by_kind.append(event.kind)
+
+    cfg = arb.MockVenueConfig("bitget", ["BTC/USDT"], initial_mid="50000", tick_interval_ms=0)
+    cfg.add_snapshot("BTC/USDT", mark_price="50000", index_price="50000", maker_bps="2", taker_bps="5")
+    cfg.set_drop_ws_updates(True)
+    runner = arb.MockRunner(venues=[cfg], timer_interval_ms=25, max_runtime_ms=3000)
+    runner.run(ReconcileTestStrategy())
+
+    assert checks["status_before"] == "new"
+    assert checks["pos_before"] == "0"
+    assert checks["status_after_1"] == "filled"
+    assert checks["filled_after_1"] == "0.2"
+    assert checks["avg_px_after_1"] == "50000"
+    assert checks["fee_after_1"] == "5"  # 0.2 * 50000 * 5 / 10000 = 5 USDT
+    assert checks["fee_asset_after_1"] == "USDT"
+    assert checks["pos_after_1"] == "0.2"
+    assert checks["fee_after_2"] == "5"
+    assert checks["pos_after_2"] == "0.2"
+    assert checks["unknown_cid"] is None
+    assert events_by_kind == ["accepted", "filled"]
+

@@ -1623,6 +1623,7 @@ impl CrossFundingStrategy {
                 submit.symbol,
                 submit.side,
                 OrderAmount::Base(submit.qty),
+                false,
                 Some(submit.client_order_id),
                 Some(submit.group_id),
                 None,
@@ -2659,6 +2660,8 @@ mod tests {
             client_order_id: Some(long_id),
             filled_qty: Decimal::ONE,
             avg_price: d("100.02"),
+            fee: None,
+            fee_asset: None,
         });
         assert!(matches!(phase(&s), Phase::Executing { .. }));
         assert!(!s.halted.load(Ordering::SeqCst));
@@ -2693,6 +2696,8 @@ mod tests {
                 client_order_id: Some(id),
                 filled_qty: Decimal::ONE,
                 avg_price: d(price),
+                fee: None,
+                fee_asset: None,
             });
         }
         assert_eq!(phase(&s), Phase::Done);
@@ -2739,6 +2744,8 @@ mod tests {
                 client_order_id: Some(id),
                 filled_qty: Decimal::ONE,
                 avg_price: d("100"),
+                fee: None,
+                fee_asset: None,
             });
         }
         assert_eq!(phases(&s).0, Phase::Done);

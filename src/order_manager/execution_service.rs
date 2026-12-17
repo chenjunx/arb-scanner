@@ -40,6 +40,7 @@ impl ExchangeAdapter {
                     side: trade.side,
                     amount: trade.amount,
                     client_order_id: trade.client_order_id.clone(),
+                    reduce_only: trade.reduce_only,
                     dry_run: false,
                 };
                 self.provider.place_market_order(req).await
@@ -54,6 +55,7 @@ impl ExchangeAdapter {
                     quantity,
                     price: *price,
                     client_order_id: trade.client_order_id.clone(),
+                    reduce_only: trade.reduce_only,
                     dry_run: false,
                 };
                 self.provider.place_limit_ioc_order(req).await
@@ -69,6 +71,7 @@ impl ExchangeAdapter {
                     price: *price,
                     client_order_id: trade.client_order_id.clone(),
                     post_only: *post_only,
+                    reduce_only: trade.reduce_only,
                     dry_run: false,
                 };
                 self.provider.place_limit_order(req).await
@@ -254,6 +257,8 @@ impl ExecutionService {
             status: OrderStatus::New,
             filled_qty: Decimal::ZERO,
             avg_price: None,
+            fee: None,
+            fee_asset: None,
             exchange_order_id: None,
             created_at_ms: current_timestamp_ms(),
             updated_at_ms: current_timestamp_ms(),
@@ -499,6 +504,7 @@ mod tests {
             side: OrderSide::Buy,
             amount: OrderAmount::Base(Decimal::ONE),
             order_kind: OrderKind::Market,
+            reduce_only: false,
             client_order_id: Some("cf1".to_string()),
             group_id: None,
             metadata: None,
@@ -515,6 +521,8 @@ mod tests {
             status: OrderStatus::New,
             filled_qty: Decimal::ZERO,
             avg_price: None,
+            fee: None,
+            fee_asset: None,
             exchange_order_id: None,
             created_at_ms: 1,
             updated_at_ms: 1,

@@ -55,6 +55,7 @@ use crate::order_manager::risk_service::RiskLimits;
 use crate::order_manager::stream::{ExchangeOrderUpdate, OrderStreamSource, StreamHandle};
 use crate::order_manager::{ExchangeAdapter, ExecutionService, InMemoryOrderStore, OrderManager, RiskService};
 use crate::position::{InMemoryPositionStore, PositionManager};
+use crate::pricing::FeeUsdtConverter;
 use crate::strategy::Strategy;
 use crate::strategy::cross_funding::PerpExchange;
 use crate::topic::{Topic, TopicBus};
@@ -673,6 +674,7 @@ pub struct MockVenueConfig {
     pub(crate) predicted_rates: Vec<PredictedFundingRate>,
     pub(crate) recent_rates: HashMap<Symbol, Vec<FundingRateRecord>>,
     pub(crate) custom_books: HashMap<Symbol, OrderBookLevels>,
+    pub(crate) drop_ws_updates: bool,
 }
 
 #[pymethods]
@@ -747,7 +749,15 @@ impl MockVenueConfig {
             predicted_rates: Vec::new(),
             recent_rates: HashMap::new(),
             custom_books: HashMap::new(),
+            drop_ws_updates: false,
         })
+    }
+
+    /// 控制离线沙箱是否模拟“交易所私有 WS 成交通知丢包”（默认 `False`）。
+    /// 设为 `True` 时下单仍在模拟撮合层执行并写入 REST `query_order` 表，但不推送 WS 更新，
+    /// 专用于测试策略层 `ctx.reconcile_order(client_order_id)` 主动 REST 查单回补。
+    fn set_drop_ws_updates(&mut self, drop: bool) {
+        self.drop_ws_updates = drop;
     }
 
     /// 向离线沙箱注入一个模拟永续合约快照（同时自动注册进该 venue 的交易对与精度缓存）。
@@ -1089,10 +1099,14 @@ struct MockOrderProvider {
     venue: Venue,
     bus: Arc<TopicBus>,
     fallback_mid: Decimal,
+    fees_by_symbol: HashMap<Symbol, TradingFee>,
+    default_fee: TradingFee,
+    drop_ws_updates: bool,
     position_manager: Arc<PositionManager>,
     update_tx: mpsc::UnboundedSender<ExchangeOrderUpdate>,
     seq: std::sync::atomic::AtomicU64,
     resting: Mutex<HashMap<String, RestingMockOrder>>,
+    exchange_orders: Mutex<HashMap<String, OrderResult>>,
 }
 
 impl MockOrderProvider {
@@ -1110,6 +1124,92 @@ impl MockOrderProvider {
             None => self.fallback_mid,
         }
     }
+
+    fn compute_fee(&self, symbol: &Symbol, filled_qty: Decimal, price: Decimal, is_maker: bool) -> (Option<Decimal>, Option<String>) {
+        if filled_qty <= Decimal::ZERO || price <= Decimal::ZERO {
+            return (None, None);
+        }
+        let schedule = self.fees_by_symbol.get(symbol).copied().unwrap_or(self.default_fee);
+        let bps = if is_maker { schedule.maker_bps } else { schedule.taker_bps };
+        let fee = (filled_qty * price * bps / Decimal::from(10_000)).round_dp(8);
+        (Some(fee), Some("USDT".to_string()))
+    }
+
+    /// 模拟真实交易所单向持仓（One-Way Mode）下的 `reduce_only` 严格校验：
+    /// 买入只减仓必须当前持有空头且数量不超过空头绝对值；卖出只减仓必须当前持有多头且数量不超过多头持仓。
+    fn validate_reduce_only(&self, symbol: &Symbol, side: OrderSide, qty: Decimal) -> anyhow::Result<()> {
+        let pos = self.position_manager.available_position(&self.venue, symbol);
+        match side {
+            OrderSide::Buy => {
+                if pos >= Decimal::ZERO {
+                    anyhow::bail!(
+                        "mock exchange reduce_only buy rejected on {}/{symbol}: current position is {pos} (no short position to reduce)",
+                        self.venue
+                    );
+                }
+                if qty > pos.abs() {
+                    anyhow::bail!(
+                        "mock exchange reduce_only buy rejected on {}/{symbol}: qty {qty} exceeds short position {}",
+                        self.venue,
+                        pos.abs()
+                    );
+                }
+            }
+            OrderSide::Sell => {
+                if pos <= Decimal::ZERO {
+                    anyhow::bail!(
+                        "mock exchange reduce_only sell rejected on {}/{symbol}: current position is {pos} (no long position to reduce)",
+                        self.venue
+                    );
+                }
+                if qty > pos {
+                    anyhow::bail!(
+                        "mock exchange reduce_only sell rejected on {}/{symbol}: qty {qty} exceeds long position {pos}",
+                        self.venue
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn record_and_maybe_push(
+        &self,
+        symbol: &Symbol,
+        client_order_id: Option<String>,
+        exchange_order_id: &str,
+        status: OrderStatus,
+        filled_qty: Decimal,
+        avg_price: Option<Decimal>,
+        fee: Option<Decimal>,
+        fee_asset: Option<String>,
+    ) {
+        self.exchange_orders.lock().unwrap().insert(
+            exchange_order_id.to_string(),
+            OrderResult {
+                order_id: exchange_order_id.to_string(),
+                status,
+                filled_qty,
+                avg_price,
+                fee,
+                fee_asset: fee_asset.clone(),
+            },
+        );
+        if !self.drop_ws_updates {
+            let _ = self.update_tx.send(ExchangeOrderUpdate {
+                venue: self.venue.clone(),
+                symbol: Some(symbol.clone()),
+                client_order_id,
+                exchange_order_id: Some(exchange_order_id.to_string()),
+                status,
+                filled_qty,
+                avg_price,
+                fee,
+                fee_asset,
+                ts_ms: now_ms(),
+            });
+        }
+    }
 }
 
 #[async_trait]
@@ -1119,24 +1219,26 @@ impl OrderProvider for MockOrderProvider {
     }
 
     async fn place_market_order_raw(&self, req: &MarketOrderRequest) -> anyhow::Result<OrderResult> {
-        let exchange_order_id = self.next_exchange_id();
         let px = self.ref_price(&req.symbol, req.side);
         let filled_qty = match req.amount {
             OrderAmount::Base(qty) => qty,
             OrderAmount::Quote(q) => (q / px).round_dp(6),
         };
-        let _ = self.update_tx.send(ExchangeOrderUpdate {
-            venue: self.venue.clone(),
-            symbol: Some(req.symbol.clone()),
-            client_order_id: req.client_order_id.clone(),
-            exchange_order_id: Some(exchange_order_id.clone()),
-            status: OrderStatus::Filled,
+        if req.reduce_only {
+            self.validate_reduce_only(&req.symbol, req.side, filled_qty)?;
+        }
+        let exchange_order_id = self.next_exchange_id();
+        let (fee, fee_asset) = self.compute_fee(&req.symbol, filled_qty, px, false);
+        self.record_and_maybe_push(
+            &req.symbol,
+            req.client_order_id.clone(),
+            &exchange_order_id,
+            OrderStatus::Filled,
             filled_qty,
-            avg_price: Some(px),
-            fee: None,
-            fee_asset: None,
-            ts_ms: now_ms(),
-        });
+            Some(px),
+            fee,
+            fee_asset,
+        );
         Ok(OrderResult {
             order_id: exchange_order_id,
             status: OrderStatus::New,
@@ -1148,29 +1250,31 @@ impl OrderProvider for MockOrderProvider {
     }
 
     async fn place_limit_ioc_order_raw(&self, req: &LimitIocOrderRequest) -> anyhow::Result<OrderResult> {
+        if req.reduce_only {
+            self.validate_reduce_only(&req.symbol, req.side, req.quantity)?;
+        }
         let exchange_order_id = self.next_exchange_id();
         let mkt = self.ref_price(&req.symbol, req.side);
         let marketable = match req.side {
             OrderSide::Buy => req.price >= mkt,
             OrderSide::Sell => req.price <= mkt,
         };
-        let (status, filled_qty, avg_price) = if marketable {
-            (OrderStatus::Filled, req.quantity, Some(mkt))
+        let (status, filled_qty, avg_price, fee, fee_asset) = if marketable {
+            let (f, fa) = self.compute_fee(&req.symbol, req.quantity, mkt, false);
+            (OrderStatus::Filled, req.quantity, Some(mkt), f, fa)
         } else {
-            (OrderStatus::Expired, Decimal::ZERO, None)
+            (OrderStatus::Expired, Decimal::ZERO, None, None, None)
         };
-        let _ = self.update_tx.send(ExchangeOrderUpdate {
-            venue: self.venue.clone(),
-            symbol: Some(req.symbol.clone()),
-            client_order_id: req.client_order_id.clone(),
-            exchange_order_id: Some(exchange_order_id.clone()),
+        self.record_and_maybe_push(
+            &req.symbol,
+            req.client_order_id.clone(),
+            &exchange_order_id,
             status,
             filled_qty,
             avg_price,
-            fee: None,
-            fee_asset: None,
-            ts_ms: now_ms(),
-        });
+            fee,
+            fee_asset,
+        );
         Ok(OrderResult {
             order_id: exchange_order_id,
             status: OrderStatus::New,
@@ -1182,6 +1286,9 @@ impl OrderProvider for MockOrderProvider {
     }
 
     async fn place_limit_order_raw(&self, req: &LimitOrderRequest) -> anyhow::Result<OrderResult> {
+        if req.reduce_only {
+            self.validate_reduce_only(&req.symbol, req.side, req.quantity)?;
+        }
         let exchange_order_id = self.next_exchange_id();
         let mkt = self.ref_price(&req.symbol, req.side);
         let marketable = match req.side {
@@ -1189,32 +1296,40 @@ impl OrderProvider for MockOrderProvider {
             OrderSide::Sell => req.price <= mkt,
         };
         if marketable && req.post_only {
-            let _ = self.update_tx.send(ExchangeOrderUpdate {
-                venue: self.venue.clone(),
-                symbol: Some(req.symbol.clone()),
-                client_order_id: req.client_order_id.clone(),
-                exchange_order_id: Some(exchange_order_id.clone()),
-                status: OrderStatus::Expired,
-                filled_qty: Decimal::ZERO,
-                avg_price: None,
-                fee: None,
-                fee_asset: None,
-                ts_ms: now_ms(),
-            });
+            self.record_and_maybe_push(
+                &req.symbol,
+                req.client_order_id.clone(),
+                &exchange_order_id,
+                OrderStatus::Expired,
+                Decimal::ZERO,
+                None,
+                None,
+                None,
+            );
         } else if marketable {
-            let _ = self.update_tx.send(ExchangeOrderUpdate {
-                venue: self.venue.clone(),
-                symbol: Some(req.symbol.clone()),
-                client_order_id: req.client_order_id.clone(),
-                exchange_order_id: Some(exchange_order_id.clone()),
-                status: OrderStatus::Filled,
-                filled_qty: req.quantity,
-                avg_price: Some(req.price),
-                fee: None,
-                fee_asset: None,
-                ts_ms: now_ms(),
-            });
+            let (fee, fee_asset) = self.compute_fee(&req.symbol, req.quantity, req.price, false);
+            self.record_and_maybe_push(
+                &req.symbol,
+                req.client_order_id.clone(),
+                &exchange_order_id,
+                OrderStatus::Filled,
+                req.quantity,
+                Some(req.price),
+                fee,
+                fee_asset,
+            );
         } else {
+            self.exchange_orders.lock().unwrap().insert(
+                exchange_order_id.clone(),
+                OrderResult {
+                    order_id: exchange_order_id.clone(),
+                    status: OrderStatus::New,
+                    filled_qty: Decimal::ZERO,
+                    avg_price: None,
+                    fee: None,
+                    fee_asset: None,
+                },
+            );
             self.resting.lock().unwrap().insert(
                 exchange_order_id.clone(),
                 RestingMockOrder {
@@ -1235,20 +1350,27 @@ impl OrderProvider for MockOrderProvider {
 
     async fn cancel_order(&self, _symbol: &Symbol, exchange_order_id: &str) -> anyhow::Result<()> {
         if let Some(resting) = self.resting.lock().unwrap().remove(exchange_order_id) {
-            let _ = self.update_tx.send(ExchangeOrderUpdate {
-                venue: self.venue.clone(),
-                symbol: Some(resting.symbol),
-                client_order_id: resting.client_order_id,
-                exchange_order_id: Some(exchange_order_id.to_string()),
-                status: OrderStatus::Expired,
-                filled_qty: Decimal::ZERO,
-                avg_price: None,
-                fee: None,
-                fee_asset: None,
-                ts_ms: now_ms(),
-            });
+            self.record_and_maybe_push(
+                &resting.symbol,
+                resting.client_order_id,
+                exchange_order_id,
+                OrderStatus::Expired,
+                Decimal::ZERO,
+                None,
+                None,
+                None,
+            );
         }
         Ok(())
+    }
+
+    async fn query_order(&self, _symbol: &Symbol, exchange_order_id: &str) -> anyhow::Result<OrderResult> {
+        self.exchange_orders
+            .lock()
+            .unwrap()
+            .get(exchange_order_id)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("mock exchange order {exchange_order_id} not found"))
     }
 
     async fn perp_position(&self, symbol: &Symbol) -> anyhow::Result<Decimal> {
@@ -1376,6 +1498,7 @@ impl MockRunner {
 
                 let mut risk_limits = HashMap::new();
                 let mut adapters = HashMap::new();
+                let mut order_providers: HashMap<Venue, Arc<dyn OrderProvider>> = HashMap::new();
                 let mut venue_services_map = HashMap::new();
                 let mut stream_sources: Vec<Box<dyn OrderStreamSource>> = Vec::new();
                 let mut feed_configs = Vec::new();
@@ -1432,6 +1555,10 @@ impl MockRunner {
                     } else {
                         cfg.custom_snapshots.clone()
                     };
+                    let fees_by_symbol: HashMap<Symbol, TradingFee> = snapshots
+                        .iter()
+                        .map(|s| (s.symbol.clone(), s.fee))
+                        .collect();
                     let cache = Arc::new(PrecisionCache::from_precisions(precisions.clone()));
                     let (info, funding_rates, perp_market) = info_providers(MockExchangeInfo {
                         venue: cfg.venue.clone(),
@@ -1454,11 +1581,19 @@ impl MockRunner {
                         venue: cfg.venue.clone(),
                         bus: bus.clone(),
                         fallback_mid: cfg.initial_mid,
+                        fees_by_symbol,
+                        default_fee: TradingFee {
+                            maker_bps: Decimal::TWO,
+                            taker_bps: Decimal::from(5),
+                        },
+                        drop_ws_updates: cfg.drop_ws_updates,
                         position_manager: position_manager.clone(),
                         update_tx: tx,
                         seq: std::sync::atomic::AtomicU64::new(0),
                         resting: Mutex::new(HashMap::new()),
+                        exchange_orders: Mutex::new(HashMap::new()),
                     });
+                    order_providers.insert(cfg.venue.clone(), orders.clone());
                     adapters.insert(
                         cfg.venue.clone(),
                         Arc::new(ExchangeAdapter::new(cfg.venue.clone(), orders.clone())),
@@ -1488,13 +1623,17 @@ impl MockRunner {
                     risk_limits,
                     position_manager.clone(),
                 ));
+                let fee_converter = Some(Arc::new(FeeUsdtConverter::new(order_providers.clone())));
                 let execution_service = Arc::new(ExecutionService::new(bus.clone(), adapters, order_store.clone()));
-                let order_manager = Arc::new(OrderManager::new(
-                    bus.clone(),
-                    position_manager.clone(),
-                    order_store,
-                    None,
-                ));
+                let order_manager = Arc::new(
+                    OrderManager::new(
+                        bus.clone(),
+                        position_manager.clone(),
+                        order_store,
+                        fee_converter,
+                    )
+                    .with_order_providers(order_providers),
+                );
 
                 let risk_handle = risk_service.start();
                 let exec_handle = execution_service.clone().start();

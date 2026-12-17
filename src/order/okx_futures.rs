@@ -22,7 +22,10 @@ use crate::types::{Symbol, Venue};
 
 use super::OrderProvider;
 use super::contract_size::ContractSizeCache;
-use super::types::{LimitOrderRequest, MarginMode, MarketOrderRequest, OrderAmount, OrderResult, OrderSide, OrderStatus};
+use super::types::{
+    LimitIocOrderRequest, LimitOrderRequest, MarginMode, MarketOrderRequest, OrderAmount, OrderResult, OrderSide,
+    OrderStatus,
+};
 
 const HOST: &str = "https://www.okx.com";
 const WS_HOST: &str = "ws.okx.com";
@@ -191,9 +194,32 @@ impl OrderProvider for OkxFuturesOrderProvider {
             anyhow::bail!("{} does not support quote-amount market orders", self.venue());
         };
         let contracts = self.contract_sizes.to_contracts(&req.symbol, quantity).await?;
-        let body =
-            build_market_order_body(&req.symbol, req.side, contracts, self.margin_mode, req.client_order_id.as_deref())
-                .with_context(|| format!("{quantity} {} 换算成 {contracts} 张", req.symbol.base))?;
+        let body = build_market_order_body(
+            &req.symbol,
+            req.side,
+            contracts,
+            self.margin_mode,
+            req.reduce_only,
+            req.client_order_id.as_deref(),
+        )
+        .with_context(|| format!("{quantity} {} 换算成 {contracts} 张", req.symbol.base))?;
+        let text = self.signed_request(reqwest::Method::POST, "/api/v5/trade/order", &[], Some(body)).await?;
+        self.contract_sizes.convert_result(&req.symbol, parse_place_order_response(&text)?).await
+    }
+
+    /// `POST /api/v5/trade/order`，`ordType=ioc`。数量换算同市价单。
+    async fn place_limit_ioc_order_raw(&self, req: &LimitIocOrderRequest) -> anyhow::Result<OrderResult> {
+        let contracts = self.contract_sizes.to_contracts(&req.symbol, req.quantity).await?;
+        let body = build_limit_ioc_order_body(
+            &req.symbol,
+            req.side,
+            contracts,
+            req.price,
+            self.margin_mode,
+            req.reduce_only,
+            req.client_order_id.as_deref(),
+        )
+        .with_context(|| format!("{} {} 换算成 {contracts} 张", req.quantity, req.symbol.base))?;
         let text = self.signed_request(reqwest::Method::POST, "/api/v5/trade/order", &[], Some(body)).await?;
         self.contract_sizes.convert_result(&req.symbol, parse_place_order_response(&text)?).await
     }
@@ -209,6 +235,7 @@ impl OrderProvider for OkxFuturesOrderProvider {
             req.price,
             req.post_only,
             self.margin_mode,
+            req.reduce_only,
             req.client_order_id.as_deref(),
         )
         .with_context(|| format!("{} {} 换算成 {contracts} 张", req.quantity, req.symbol.base))?;
@@ -306,6 +333,7 @@ fn build_market_order_body(
     side: OrderSide,
     quantity: Decimal,
     margin_mode: MarginMode,
+    reduce_only: bool,
     client_order_id: Option<&str>,
 ) -> anyhow::Result<serde_json::Value> {
     if quantity <= Decimal::ZERO {
@@ -321,6 +349,9 @@ fn build_market_order_body(
         "ordType": "market",
         "sz": quantity.normalize().to_string(),
     });
+    if reduce_only {
+        body["reduceOnly"] = serde_json::Value::Bool(true);
+    }
     if let Some(id) = client_order_id.filter(|id| !id.is_empty()) {
         // 不合规的 id 交易所会拒单；与其截断/改写导致推送关联不上，不如直接报错。
         if id.len() > CL_ORD_ID_MAX_LEN || !id.chars().all(|c| c.is_ascii_alphanumeric()) {
@@ -331,6 +362,25 @@ fn build_market_order_body(
     Ok(body)
 }
 
+fn build_limit_ioc_order_body(
+    symbol: &Symbol,
+    side: OrderSide,
+    quantity: Decimal,
+    price: Decimal,
+    margin_mode: MarginMode,
+    reduce_only: bool,
+    client_order_id: Option<&str>,
+) -> anyhow::Result<serde_json::Value> {
+    if price <= Decimal::ZERO {
+        anyhow::bail!("okx order price must be positive, got {price}");
+    }
+    let mut body = build_market_order_body(symbol, side, quantity, margin_mode, reduce_only, client_order_id)?;
+    body["ordType"] = serde_json::Value::String("ioc".to_string());
+    body["px"] = serde_json::Value::String(price.normalize().to_string());
+    Ok(body)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_limit_order_body(
     symbol: &Symbol,
     side: OrderSide,
@@ -338,12 +388,13 @@ fn build_limit_order_body(
     price: Decimal,
     post_only: bool,
     margin_mode: MarginMode,
+    reduce_only: bool,
     client_order_id: Option<&str>,
 ) -> anyhow::Result<serde_json::Value> {
     if price <= Decimal::ZERO {
         anyhow::bail!("okx order price must be positive, got {price}");
     }
-    let mut body = build_market_order_body(symbol, side, quantity, margin_mode, client_order_id)?;
+    let mut body = build_market_order_body(symbol, side, quantity, margin_mode, reduce_only, client_order_id)?;
     body["ordType"] = serde_json::Value::String(if post_only { "post_only" } else { "limit" }.to_string());
     body["px"] = serde_json::Value::String(price.normalize().to_string());
     Ok(body)
@@ -409,6 +460,11 @@ struct OkxOrder {
     fill_fee: String,
     #[serde(default)]
     fill_fee_ccy: String,
+    /// REST `GET /api/v5/trade/order` 整单累计手续费（负数是扣费、正数是返佣）。
+    #[serde(default)]
+    fee: String,
+    #[serde(default)]
+    fee_ccy: String,
 }
 
 impl OkxOrder {
@@ -454,13 +510,24 @@ impl OkxOrder {
 fn parse_query_order_response(text: &str) -> anyhow::Result<OrderResult> {
     let orders: Vec<OkxOrder> = parse_okx_data(text, "order")?;
     let order = orders.into_iter().next().context("okx order response has no data")?;
+    let filled_qty = order.filled_qty();
+    let fee_asset = if !order.fee_ccy.is_empty() {
+        Some(order.fee_ccy.clone())
+    } else if order.inst_id.ends_with("-USDT-SWAP") {
+        Some("USDT".to_string())
+    } else {
+        None
+    };
+    let fee = opt_decimal(&order.fee)
+        .filter(|_| filled_qty > Decimal::ZERO && fee_asset.is_some())
+        .map(|f| -f);
     Ok(OrderResult {
         order_id: order.ord_id.clone(),
         status: order.status(),
-        filled_qty: order.filled_qty(),
+        filled_qty,
         avg_price: order.avg_price(),
-        fee: None,
-        fee_asset: None,
+        fee: fee,
+        fee_asset: fee.and(fee_asset),
     })
 }
 
@@ -796,37 +863,51 @@ mod tests {
     #[test]
     fn builds_market_order_body() {
         let symbol = Symbol::new("PEPE", "USDT");
-        let body = build_market_order_body(&symbol, OrderSide::Sell, "2.50".parse().unwrap(), MarginMode::Isolated, Some("cf170000000000012345")).unwrap();
+        let body = build_market_order_body(&symbol, OrderSide::Sell, "2.50".parse().unwrap(), MarginMode::Isolated, false, Some("cf170000000000012345")).unwrap();
         assert_eq!(body["instId"], "PEPE-USDT-SWAP");
         assert_eq!(body["tdMode"], "isolated");
         assert_eq!(body["side"], "sell");
         assert_eq!(body["ordType"], "market");
         assert_eq!(body["sz"], "2.5");
         assert_eq!(body["clOrdId"], "cf170000000000012345");
+        assert!(body.get("reduceOnly").is_none());
 
-        let body = build_market_order_body(&symbol, OrderSide::Buy, Decimal::ONE, MarginMode::Cross, None).unwrap();
+        let body = build_market_order_body(&symbol, OrderSide::Buy, Decimal::ONE, MarginMode::Cross, true, None).unwrap();
         assert_eq!(body["tdMode"], "cross");
+        assert_eq!(body["reduceOnly"], true);
         assert!(body.get("clOrdId").is_none());
     }
 
     #[test]
-    fn builds_limit_order_body_with_post_only() {
+    fn builds_limit_and_ioc_order_bodies_with_post_only_and_reduce_only() {
         let symbol = Symbol::new("PEPE", "USDT");
-        let limit = build_limit_order_body(&symbol, OrderSide::Buy, Decimal::ONE, "0.0000120".parse().unwrap(), false, MarginMode::Cross, None).unwrap();
+        let limit = build_limit_order_body(&symbol, OrderSide::Buy, Decimal::ONE, "0.0000120".parse().unwrap(), false, MarginMode::Cross, false, None).unwrap();
         assert_eq!(limit["ordType"], "limit");
         assert_eq!(limit["px"], "0.000012");
         assert_eq!(limit["sz"], "1");
-        let post_only = build_limit_order_body(&symbol, OrderSide::Sell, Decimal::ONE, Decimal::ONE, true, MarginMode::Cross, None).unwrap();
+        assert!(limit.get("reduceOnly").is_none());
+
+        let post_only = build_limit_order_body(&symbol, OrderSide::Sell, Decimal::ONE, Decimal::ONE, true, MarginMode::Cross, true, None).unwrap();
         assert_eq!(post_only["ordType"], "post_only");
-        assert!(build_limit_order_body(&symbol, OrderSide::Buy, Decimal::ONE, Decimal::ZERO, false, MarginMode::Cross, None).is_err());
+        assert_eq!(post_only["reduceOnly"], true);
+
+        let ioc = build_limit_ioc_order_body(&symbol, OrderSide::Buy, Decimal::TWO, "0.5".parse().unwrap(), MarginMode::Isolated, true, Some("ioc1")).unwrap();
+        assert_eq!(ioc["ordType"], "ioc");
+        assert_eq!(ioc["px"], "0.5");
+        assert_eq!(ioc["sz"], "2");
+        assert_eq!(ioc["reduceOnly"], true);
+        assert_eq!(ioc["clOrdId"], "ioc1");
+
+        assert!(build_limit_order_body(&symbol, OrderSide::Buy, Decimal::ONE, Decimal::ZERO, false, MarginMode::Cross, false, None).is_err());
+        assert!(build_limit_ioc_order_body(&symbol, OrderSide::Buy, Decimal::ONE, Decimal::ZERO, MarginMode::Cross, false, None).is_err());
     }
 
     #[test]
     fn rejects_invalid_cl_ord_id_and_size() {
         let symbol = Symbol::new("PEPE", "USDT");
-        assert!(build_market_order_body(&symbol, OrderSide::Buy, Decimal::ONE, MarginMode::Cross, Some("cf-1-2")).is_err());
-        assert!(build_market_order_body(&symbol, OrderSide::Buy, Decimal::ONE, MarginMode::Cross, Some(&"a".repeat(33))).is_err());
-        assert!(build_market_order_body(&symbol, OrderSide::Buy, Decimal::ZERO, MarginMode::Cross, None).is_err());
+        assert!(build_market_order_body(&symbol, OrderSide::Buy, Decimal::ONE, MarginMode::Cross, false, Some("cf-1-2")).is_err());
+        assert!(build_market_order_body(&symbol, OrderSide::Buy, Decimal::ONE, MarginMode::Cross, false, Some(&"a".repeat(33))).is_err());
+        assert!(build_market_order_body(&symbol, OrderSide::Buy, Decimal::ZERO, MarginMode::Cross, false, None).is_err());
     }
 
     #[test]
@@ -846,16 +927,23 @@ mod tests {
 
     #[test]
     fn parses_query_order() {
-        let text = r#"{"code":"0","msg":"","data":[{"instId":"PEPE-USDT-SWAP","ordId":"1","clOrdId":"cf1","state":"filled","accFillSz":"3","avgPx":"0.000004036","fee":"-0.001"}]}"#;
+        let text = r#"{"code":"0","msg":"","data":[{"instId":"PEPE-USDT-SWAP","ordId":"1","clOrdId":"cf1","state":"filled","accFillSz":"3","avgPx":"0.000004036","fee":"-0.001","feeCcy":"USDT"}]}"#;
         let result = parse_query_order_response(text).unwrap();
         assert_eq!(result.status, OrderStatus::Filled);
         assert_eq!(result.filled_qty, Decimal::from(3));
         assert_eq!(result.avg_price, Some("0.000004036".parse().unwrap()));
+        assert_eq!(result.fee, Some("0.001".parse().unwrap()));
+        assert_eq!(result.fee_asset.as_deref(), Some("USDT"));
 
-        let text = r#"{"code":"0","msg":"","data":[{"instId":"PEPE-USDT-SWAP","ordId":"1","state":"canceled","accFillSz":"0","avgPx":""}]}"#;
+        let rebate = r#"{"code":"0","msg":"","data":[{"instId":"PEPE-USDT-SWAP","ordId":"2","state":"filled","accFillSz":"3","avgPx":"0.000004","fee":"0.0005","feeCcy":"USDT"}]}"#;
+        let result = parse_query_order_response(rebate).unwrap();
+        assert_eq!(result.fee, Some("-0.0005".parse().unwrap()));
+
+        let text = r#"{"code":"0","msg":"","data":[{"instId":"PEPE-USDT-SWAP","ordId":"1","state":"canceled","accFillSz":"0","avgPx":"","fee":"0","feeCcy":"USDT"}]}"#;
         let result = parse_query_order_response(text).unwrap();
         assert_eq!(result.status, OrderStatus::Expired);
         assert_eq!(result.avg_price, None);
+        assert_eq!(result.fee, None);
     }
 
     #[test]

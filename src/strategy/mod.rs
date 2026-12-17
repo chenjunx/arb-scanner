@@ -206,6 +206,7 @@ pub trait Strategy: Send + Sync {
         symbol: Symbol,
         side: OrderSide,
         amount: OrderAmount,
+        reduce_only: bool,
         client_order_id: Option<String>,
         group_id: Option<String>,
         metadata: Option<String>,
@@ -218,6 +219,7 @@ pub trait Strategy: Send + Sync {
             side,
             amount,
             order_kind: OrderKind::Market,
+            reduce_only,
             client_order_id: Some(client_order_id),
             group_id,
             metadata,
@@ -228,6 +230,7 @@ pub trait Strategy: Send + Sync {
 
     /// 提交限价 IOC 单到风控层：与 `submit_order` 相同的字段/发布逻辑，
     /// 只是 `amount` 固定按基础币数量、`order_kind` 带上限价。
+    #[allow(clippy::too_many_arguments)]
     fn submit_limit_ioc_order(
         &self,
         venue: Venue,
@@ -235,6 +238,7 @@ pub trait Strategy: Send + Sync {
         side: OrderSide,
         quantity: Decimal,
         price: Decimal,
+        reduce_only: bool,
         client_order_id: Option<String>,
         group_id: Option<String>,
         metadata: Option<String>,
@@ -247,6 +251,7 @@ pub trait Strategy: Send + Sync {
             side,
             amount: OrderAmount::Base(quantity),
             order_kind: OrderKind::LimitIoc { price },
+            reduce_only,
             client_order_id: Some(client_order_id),
             group_id,
             metadata,
@@ -258,6 +263,7 @@ pub trait Strategy: Send + Sync {
     /// 提交 GTC 限价单到风控层：与 `submit_limit_ioc_order` 相同的字段/发布
     /// 逻辑，只是 `order_kind` 换成 `Limit`（挂单直到主动撤单或完全成交）。
     /// `post_only=true` 时订单若会立即吃单，交易所直接拒绝/取消。
+    #[allow(clippy::too_many_arguments)]
     fn submit_limit_order(
         &self,
         venue: Venue,
@@ -266,6 +272,7 @@ pub trait Strategy: Send + Sync {
         quantity: Decimal,
         price: Decimal,
         post_only: bool,
+        reduce_only: bool,
         client_order_id: Option<String>,
         group_id: Option<String>,
         metadata: Option<String>,
@@ -278,6 +285,7 @@ pub trait Strategy: Send + Sync {
             side,
             amount: OrderAmount::Base(quantity),
             order_kind: OrderKind::Limit { price, post_only },
+            reduce_only,
             client_order_id: Some(client_order_id),
             group_id,
             metadata,

@@ -265,6 +265,7 @@ mod tests {
             side: OrderSide::Buy,
             amount,
             client_order_id: None,
+            reduce_only: false,
             dry_run,
         }
     }
@@ -276,6 +277,7 @@ mod tests {
             quantity,
             price,
             client_order_id: None,
+            reduce_only: false,
             dry_run,
         }
     }
@@ -287,6 +289,7 @@ mod tests {
             quantity,
             price,
             post_only: false,
+            reduce_only: false,
             client_order_id: None,
             dry_run,
         }

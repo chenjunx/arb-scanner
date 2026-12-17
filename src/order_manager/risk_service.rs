@@ -140,6 +140,8 @@ impl RiskService {
                     status: OrderStatus::New,
                     filled_qty: Decimal::ZERO,
                     avg_price: None,
+                    fee: None,
+                    fee_asset: None,
                     exchange_order_id: None,
                     created_at_ms: now_ms(),
                     updated_at_ms: now_ms(),
@@ -182,14 +184,6 @@ impl RiskService {
         let symbol = &request.symbol;
         let limits = self.limits_for(venue, symbol);
 
-        if let Some(link_health) = &self.link_health {
-            if !link_health.is_healthy(venue) {
-                return RiskCheckResult::Rejected {
-                    reason: format!("venue {venue} link is unhealthy, rejecting order"),
-                };
-            }
-        }
-
         let order_qty = request.amount.value();
         if order_qty > limits.max_order_amount {
             return RiskCheckResult::Rejected {
@@ -198,6 +192,21 @@ impl RiskService {
                     limits.max_order_amount
                 ),
             };
+        }
+
+        // 只减仓平仓单（reduce_only=true）在交易所侧本身无法扩大敞口；跳过本地链路健康、
+        // 频率窗口、持仓上限与跨所失衡拦截，确保行情 WS 断流切 REST 紧急平仓或重启后
+        // 本地内存仓位未对齐时的平仓单永远不会被本地风控误拦。
+        if request.reduce_only {
+            return RiskCheckResult::Approved;
+        }
+
+        if let Some(link_health) = &self.link_health {
+            if !link_health.is_healthy(venue) {
+                return RiskCheckResult::Rejected {
+                    reason: format!("venue {venue} link is unhealthy, rejecting order"),
+                };
+            }
         }
 
         let key = (venue.clone(), symbol.clone());
@@ -315,6 +324,7 @@ mod tests {
             side,
             amount: OrderAmount::Base(qty),
             order_kind: OrderKind::Market,
+            reduce_only: false,
             client_order_id: None,
             group_id: None,
             metadata: None,
@@ -457,5 +467,50 @@ mod tests {
             RiskCheckResult::Rejected { reason } => assert!(reason.contains("max_diff_ratio")),
             RiskCheckResult::Approved => panic!("expected rejection: already unhedged and getting worse"),
         }
+    }
+
+    #[test]
+    fn reduce_only_bypasses_imbalance_and_position_limits_but_respects_max_order_amount() {
+        let pm = Arc::new(PositionManager::new(Arc::new(InMemoryPositionStore::new())));
+        let symbol = Symbol::new("BTC", "USDT");
+        let kraken = Venue::new("kraken_spot");
+        let binance = Venue::new("binance_spot");
+        seed_position(&pm, &kraken, &symbol, Decimal::from(50));
+        seed_position(&pm, &binance, &symbol, Decimal::from(50));
+
+        let mut limits_map = StdHashMap::new();
+        limits_map.insert(
+            (kraken.clone(), symbol.clone()),
+            RiskLimits {
+                max_order_amount: Decimal::from(40),
+                max_position: Decimal::from(10),
+                max_orders_per_window: 0,
+            },
+        );
+        let mut imbalance = HashMap::new();
+        imbalance.insert(
+            "BTC".to_string(),
+            AssetImbalanceLimit {
+                venue_a: kraken.clone(),
+                venue_b: binance,
+                max_diff_ratio: Decimal::new(1, 1),
+            },
+        );
+        let service = RiskService::new(
+            Arc::new(TopicBus::new()),
+            Arc::new(InMemoryOrderIdAllocator::new()),
+            Arc::new(InMemoryOrderStore::new()),
+            limits_map,
+            pm,
+        )
+        .with_asset_imbalance_limits(imbalance);
+
+        let mut req = trade_request(kraken.clone(), symbol.clone(), OrderSide::Sell, Decimal::from(30));
+        req.reduce_only = true;
+        assert!(matches!(service.check_trade(&req), RiskCheckResult::Approved));
+
+        let mut oversized = trade_request(kraken, symbol, OrderSide::Sell, Decimal::from(50));
+        oversized.reduce_only = true;
+        assert!(matches!(service.check_trade(&oversized), RiskCheckResult::Rejected { .. }));
     }
 }

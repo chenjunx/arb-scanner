@@ -94,6 +94,9 @@ impl OrderProvider for KrakenOrderProvider {
     }
 
     async fn place_market_order_raw(&self, req: &MarketOrderRequest) -> anyhow::Result<OrderResult> {
+        if req.reduce_only {
+            anyhow::bail!("{} (spot) does not support reduce_only orders", self.venue());
+        }
         let OrderAmount::Base(quantity) = req.amount else {
             anyhow::bail!("{} does not support quote-amount market orders", self.venue());
         };
@@ -108,6 +111,9 @@ impl OrderProvider for KrakenOrderProvider {
     }
 
     async fn place_limit_ioc_order_raw(&self, req: &LimitIocOrderRequest) -> anyhow::Result<OrderResult> {
+        if req.reduce_only {
+            anyhow::bail!("{} (spot) does not support reduce_only orders", self.venue());
+        }
         let params = build_limit_ioc_add_order_params(
             &Self::kraken_pair(&req.symbol),
             req.side,
@@ -120,6 +126,9 @@ impl OrderProvider for KrakenOrderProvider {
     }
 
     async fn place_limit_order_raw(&self, req: &LimitOrderRequest) -> anyhow::Result<OrderResult> {
+        if req.reduce_only {
+            anyhow::bail!("{} (spot) does not support reduce_only orders", self.venue());
+        }
         let params = build_limit_add_order_params(
             &Self::kraken_pair(&req.symbol),
             req.side,

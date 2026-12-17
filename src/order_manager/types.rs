@@ -56,6 +56,8 @@ pub struct OrderRequest {
     pub amount: OrderAmount,
     #[serde(default)]
     pub order_kind: OrderKind,
+    #[serde(default)]
+    pub reduce_only: bool,
     pub client_order_id: Option<String>,
     pub group_id: Option<String>,
     pub metadata: Option<String>,
@@ -193,6 +195,12 @@ pub struct Order {
     pub filled_qty: Decimal,
     /// 平均成交价（划转单始终为 None）
     pub avg_price: Option<Decimal>,
+    /// 订单累计真实手续费（正数为扣费成本，负数为 Maker 返佣；拿不到真实值或混合币种时为 None）
+    #[serde(default)]
+    pub fee: Option<Decimal>,
+    /// 订单累计真实手续费计价币种
+    #[serde(default)]
+    pub fee_asset: Option<String>,
     /// 交易所订单 ID 或提币 ID
     pub exchange_order_id: Option<String>,
     pub created_at_ms: u64,
@@ -226,12 +234,16 @@ pub enum OrderEvent {
         client_order_id: Option<String>,
         filled_qty: Decimal,
         avg_price: Decimal,
+        fee: Option<Decimal>,
+        fee_asset: Option<String>,
     },
     Filled {
         order_id: OrderId,
         client_order_id: Option<String>,
         filled_qty: Decimal,
         avg_price: Decimal,
+        fee: Option<Decimal>,
+        fee_asset: Option<String>,
     },
     /// 划转单已成功提币（仓位已同步更新）
     Transferred {
@@ -258,6 +270,8 @@ pub enum OrderEvent {
         client_order_id: Option<String>,
         filled_qty: Decimal,
         avg_price: Decimal,
+        fee: Option<Decimal>,
+        fee_asset: Option<String>,
     },
 }
 
@@ -312,5 +326,36 @@ mod order_kind_tests {
     fn limit_without_post_only_field_deserializes_as_false() {
         let kind: OrderKind = serde_json::from_str(r#"{"Limit":{"price":"50000"}}"#).unwrap();
         assert!(matches!(kind, OrderKind::Limit { post_only: false, .. }));
+    }
+
+    #[test]
+    fn legacy_order_json_without_reduce_only_or_fee_deserializes_cleanly() {
+        let raw = r#"{
+            "order_id": "ORD-1",
+            "request": {
+                "kind": "trade",
+                "strategy_id": "s1",
+                "venue": "binance_futures",
+                "symbol": {"base": "BTC", "quote": "USDT"},
+                "side": "Buy",
+                "amount": {"Base": "0.1"},
+                "order_kind": "Market",
+                "client_order_id": "cid1",
+                "group_id": null,
+                "metadata": null,
+                "order_id": "ORD-1"
+            },
+            "status": "Filled",
+            "filled_qty": "0.1",
+            "avg_price": "60000",
+            "exchange_order_id": "12345",
+            "created_at_ms": 100,
+            "updated_at_ms": 200,
+            "reject_reason": null
+        }"#;
+        let order: Order = serde_json::from_str(raw).unwrap();
+        assert!(!order.request.as_trade().unwrap().reduce_only);
+        assert_eq!(order.fee, None);
+        assert_eq!(order.fee_asset, None);
     }
 }

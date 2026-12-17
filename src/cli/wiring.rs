@@ -213,6 +213,7 @@ pub async fn build_manual_pipeline(
         );
         fee_providers.insert(leg.venue.clone(), leg.provider.clone());
     }
+    let order_providers = fee_providers.clone();
     let fee_converter = Some(Arc::new(FeeUsdtConverter::new(fee_providers)));
 
     let risk_service = Arc::new(
@@ -226,7 +227,10 @@ pub async fn build_manual_pipeline(
         .with_asset_imbalance_limits(asset_imbalance_limits),
     );
     let execution_service = Arc::new(ExecutionService::new(bus.clone(), adapters, order_store.clone()));
-    let order_manager = Arc::new(OrderManager::new(bus.clone(), position_manager, order_store, fee_converter));
+    let order_manager = Arc::new(
+        OrderManager::new(bus.clone(), position_manager, order_store, fee_converter)
+            .with_order_providers(order_providers),
+    );
 
     let _risk_handle = risk_service.clone().start();
     let _execution_handle = execution_service.clone().start();

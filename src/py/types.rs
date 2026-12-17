@@ -549,6 +549,36 @@ impl PyOrderEvent {
     }
 
     #[getter]
+    fn fee(&self) -> Option<String> {
+        match &self.inner {
+            OrderEvent::PartiallyFilled { fee: Some(f), .. }
+            | OrderEvent::Filled { fee: Some(f), .. }
+            | OrderEvent::Cancelled { fee: Some(f), .. } => Some(f.normalize().to_string()),
+            _ => None,
+        }
+    }
+
+    #[getter]
+    fn fee_f64(&self) -> Option<f64> {
+        match &self.inner {
+            OrderEvent::PartiallyFilled { fee: Some(f), .. }
+            | OrderEvent::Filled { fee: Some(f), .. }
+            | OrderEvent::Cancelled { fee: Some(f), .. } => Some(dec_to_f64(*f)),
+            _ => None,
+        }
+    }
+
+    #[getter]
+    fn fee_asset(&self) -> Option<String> {
+        match &self.inner {
+            OrderEvent::PartiallyFilled { fee_asset, .. }
+            | OrderEvent::Filled { fee_asset, .. }
+            | OrderEvent::Cancelled { fee_asset, .. } => fee_asset.clone(),
+            _ => None,
+        }
+    }
+
+    #[getter]
     fn reason(&self) -> Option<String> {
         match &self.inner {
             OrderEvent::RejectedByRisk { reason, .. } | OrderEvent::RejectedByExchange { reason, .. } => {
@@ -560,12 +590,14 @@ impl PyOrderEvent {
 
     fn __repr__(&self) -> String {
         format!(
-            "PyOrderEvent(kind='{}', order_id='{}', client_order_id={:?}, filled_qty={:?}, avg_price={:?}, reason={:?})",
+            "PyOrderEvent(kind='{}', order_id='{}', client_order_id={:?}, filled_qty={:?}, avg_price={:?}, fee={:?}, fee_asset={:?}, reason={:?})",
             self.kind(),
             self.order_id(),
             self.client_order_id(),
             self.filled_qty(),
             self.avg_price(),
+            self.fee(),
+            self.fee_asset(),
             self.reason()
         )
     }
@@ -641,6 +673,11 @@ impl PyOrder {
     }
 
     #[getter]
+    fn reduce_only(&self) -> bool {
+        self.inner.request.as_trade().map(|r| r.reduce_only).unwrap_or(false)
+    }
+
+    #[getter]
     fn status(&self) -> &'static str {
         status_str(self.inner.status)
     }
@@ -666,6 +703,21 @@ impl PyOrder {
     }
 
     #[getter]
+    fn fee(&self) -> Option<String> {
+        self.inner.fee.map(|f| f.normalize().to_string())
+    }
+
+    #[getter]
+    fn fee_f64(&self) -> Option<f64> {
+        self.inner.fee.map(dec_to_f64)
+    }
+
+    #[getter]
+    fn fee_asset(&self) -> Option<String> {
+        self.inner.fee_asset.clone()
+    }
+
+    #[getter]
     fn reject_reason(&self) -> Option<String> {
         self.inner.reject_reason.clone()
     }
@@ -682,14 +734,16 @@ impl PyOrder {
 
     fn __repr__(&self) -> String {
         format!(
-            "PyOrder(order_id='{}', client_order_id={:?}, venue='{}', symbol='{}', status='{}', filled_qty='{}', avg_price={:?})",
+            "PyOrder(order_id='{}', client_order_id={:?}, venue='{}', symbol='{}', status='{}', reduce_only={}, filled_qty='{}', avg_price={:?}, fee={:?})",
             self.order_id(),
             self.client_order_id(),
             self.venue(),
             self.symbol(),
             self.status(),
+            self.reduce_only(),
             self.filled_qty(),
-            self.avg_price()
+            self.avg_price(),
+            self.fee()
         )
     }
 }

@@ -1,11 +1,10 @@
-//! `reconcile-order` 子命令：一次性核对/修正卡在非终态(通常是 `New`)的历史
-//! 订单，用于修复 `process_order` 并发覆盖写这个历史 bug 遗留下来的脏数据
-//! (根因见 manager.rs 里 `process_order` 的注释)。只处理 `binance_spot`/
-//! `binance_futures` 两个场所(Kraken 的 `query_order` 没有实现)。
+//! `reconcile-order` 子命令：一次性核对/修正卡在非终态(通常是 `New` 或 `PartiallyFilled`)
+//! 的历史订单。支持 `binance_spot`、`gate_spot` 及四家永续合约场所
+//! （`binance_futures` / `okx_futures` / `gate_futures` / `bitget_futures`）。
 //!
 //! 默认只读：从 Redis 读订单 -> 按 exchange_order_id 查交易所 REST -> 打印
 //! 结果，不落库。确认输出和交易所后台一致后，加 `--confirm` 重新执行一次
-//! 才会真正调用 `handle_exchange_update` 写回 Redis——这是修改生产数据的一步，
+//! 才会真正调用 `OrderManager::apply_reconciled_result` 写回 Redis——这是修改生产数据的一步，
 //! 刻意要求分两次执行、不给默认写权限。
 
 use std::sync::Arc;
@@ -15,16 +14,24 @@ use clap::Args;
 use dashmap::DashMap;
 use log::info;
 
+use crate::exchange_info::ExchangeInfoProvider;
+use crate::exchange_info::gate::GateExchangeInfoProvider;
+use crate::exchange_info::okx::OkxExchangeInfoProvider;
 use crate::net;
 use crate::order::OrderProvider;
 use crate::order::binance::BinanceOrderProvider;
 use crate::order::binance_futures::BinanceFuturesOrderProvider;
+use crate::order::bitget_futures::BitgetFuturesOrderProvider;
+use crate::order::contract_size::ContractSizeCache;
+use crate::order::gate::GateOrderProvider;
+use crate::order::gate_futures::GateFuturesOrderProvider;
+use crate::order::okx_futures::OkxFuturesOrderProvider;
+use crate::order::types::MarginMode;
 use crate::order_manager::types::OrderId;
-use crate::order_manager::{ExchangeOrderUpdate, OrderManager, OrderStore, RedisOrderStore};
+use crate::order_manager::{OrderManager, OrderStore, RedisOrderStore};
 use crate::topic::TopicBus;
 use crate::types::Venue;
 
-use super::args::now_ms;
 use super::wiring;
 
 #[derive(Args, Debug)]
@@ -75,18 +82,7 @@ pub async fn run(args: ReconcileOrderArgs) -> anyhow::Result<()> {
         .with_context(|| format!("order {order_id} 没有 exchange_order_id，请用 --exchange-order-id 手工指定"))?;
 
     let proxy = net::proxy_from_env();
-    let spot_venue = Venue::new("binance_spot");
-    let futures_venue = Venue::new("binance_futures");
-    let provider: Arc<dyn OrderProvider> = if trade.venue == spot_venue {
-        Arc::new(BinanceOrderProvider::from_env(spot_venue.clone(), testnet, proxy.as_deref())?)
-    } else if trade.venue == futures_venue {
-        Arc::new(BinanceFuturesOrderProvider::from_env(futures_venue.clone(), testnet, proxy.as_deref())?)
-    } else {
-        anyhow::bail!(
-            "reconcile-order: venue {} 不支持 REST 核对(目前只实现了 binance_spot/binance_futures)",
-            trade.venue
-        );
-    };
+    let provider = build_reconcile_provider(&trade.venue, testnet, proxy.as_deref())?;
 
     let result = provider
         .query_order(&trade.symbol, &exchange_order_id)
@@ -106,29 +102,50 @@ pub async fn run(args: ReconcileOrderArgs) -> anyhow::Result<()> {
         return Ok(());
     }
 
-    info!("reconcile-order: --confirm 已指定，写入 handle_exchange_update 落库");
+    info!("reconcile-order: --confirm 已指定，写入 apply_reconciled_result 落库");
 
     let order_manager = Arc::new(OrderManager::new(bus.clone(), position_manager, order_store, None));
 
     order_manager.seed_order(order.clone());
-
     order_manager
-        .handle_exchange_update(ExchangeOrderUpdate {
-            venue: trade.venue.clone(),
-            symbol: Some(trade.symbol.clone()),
-            client_order_id: trade.client_order_id.clone(),
-            exchange_order_id: Some(exchange_order_id),
-            status: result.status,
-            filled_qty: result.filled_qty,
-            avg_price: result.avg_price,
-            fee: result.fee,
-            fee_asset: result.fee_asset,
-            ts_ms: now_ms(),
-        })
+        .apply_reconciled_result(&order, &exchange_order_id, result)
         .await;
 
     let final_order = order_manager.get_order(&order_id);
     println!("落库后订单状态: {final_order:#?}");
 
     Ok(())
+}
+
+fn build_reconcile_provider(venue: &Venue, testnet: bool, proxy: Option<&str>) -> anyhow::Result<Arc<dyn OrderProvider>> {
+    Ok(match venue.as_str() {
+        "binance_spot" => Arc::new(BinanceOrderProvider::from_env(venue.clone(), testnet, proxy)?),
+        "binance_futures" => Arc::new(BinanceFuturesOrderProvider::from_env(venue.clone(), testnet, proxy)?),
+        "gate_spot" => Arc::new(GateOrderProvider::from_env(venue.clone(), proxy)?),
+        "gate_futures" => {
+            let info: Arc<dyn ExchangeInfoProvider> = Arc::new(GateExchangeInfoProvider::from_env(venue.clone(), proxy)?);
+            Arc::new(GateFuturesOrderProvider::from_env(
+                venue.clone(),
+                Arc::new(ContractSizeCache::new(info)),
+                proxy,
+            )?)
+        }
+        "okx_futures" => {
+            let info: Arc<dyn ExchangeInfoProvider> = Arc::new(OkxExchangeInfoProvider::new(venue.clone(), proxy)?);
+            Arc::new(OkxFuturesOrderProvider::from_env(
+                venue.clone(),
+                MarginMode::Cross,
+                Arc::new(ContractSizeCache::new(info)),
+                proxy,
+            )?)
+        }
+        "bitget_futures" => Arc::new(BitgetFuturesOrderProvider::from_env(
+            venue.clone(),
+            MarginMode::Cross,
+            proxy,
+        )?),
+        other => anyhow::bail!(
+            "reconcile-order: venue {other} 不支持 REST 核对(支持 binance_spot / gate_spot / binance_futures / okx_futures / gate_futures / bitget_futures)"
+        ),
+    })
 }

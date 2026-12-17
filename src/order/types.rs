@@ -45,6 +45,8 @@ pub struct MarketOrderRequest {
     /// 幂等去重用的客户端订单号；不同交易所是否必填/长度限制不同，
     /// 具体由各交易所实现自行处理。
     pub client_order_id: Option<String>,
+    /// 只减仓标志（仅永续合约支持；现货网关收到 `true` 会直接报错拦截）。
+    pub reduce_only: bool,
     /// true 时只做下单前校验(数量为正；数量精度/最小下单量由调用方通过
     /// `exchange_info::PrecisionCache` 提前转换好，这里不重复校验)，不真正
     /// 提交订单。
@@ -67,6 +69,8 @@ pub struct LimitIocOrderRequest {
     pub price: Decimal,
     /// 语义同 `MarketOrderRequest::client_order_id`。
     pub client_order_id: Option<String>,
+    /// 只减仓标志（仅永续合约支持；现货网关收到 `true` 会直接报错拦截）。
+    pub reduce_only: bool,
     /// 语义同 `MarketOrderRequest::dry_run`。
     pub dry_run: bool,
 }
@@ -88,6 +92,8 @@ pub struct LimitOrderRequest {
     pub client_order_id: Option<String>,
     /// 只做 maker：订单若会立即吃单，交易所直接拒绝/取消，不成交。
     pub post_only: bool,
+    /// 只减仓标志（仅永续合约支持；现货网关收到 `true` 会直接报错拦截）。
+    pub reduce_only: bool,
     /// 语义同 `MarketOrderRequest::dry_run`。
     pub dry_run: bool,
 }

@@ -10,6 +10,7 @@ use crate::exchange_info::PrecisionCache;
 use crate::market_data::now_ms;
 use crate::order::types::{MarketOrderRequest, OrderAmount, OrderResult, OrderSide};
 use crate::order::OrderProvider;
+#[cfg(test)]
 use crate::order_manager::stream::ExchangeOrderUpdate;
 use crate::order_manager::types::{OrderEvent, OrderId};
 use crate::order_manager::OrderManager;
@@ -88,6 +89,7 @@ pub async fn open_hedged_position_dry_run(
             side: OrderSide::Buy,
             amount: OrderAmount::Quote(params.quote_amount),
             client_order_id: params.client_order_id_prefix.as_ref().map(|p| format!("{p}-spot")),
+            reduce_only: false,
             dry_run: true,
         })
         .await?;
@@ -199,8 +201,8 @@ impl ManualStrategy {
             status: spot_order_after_fill.status,
             filled_qty,
             avg_price: Some(spot_avg_price),
-            fee: None,
-            fee_asset: None,
+            fee: spot_order_after_fill.fee,
+            fee_asset: spot_order_after_fill.fee_asset,
         };
 
         let futures_qty = futures_precision
@@ -243,8 +245,8 @@ impl ManualStrategy {
             status: futures_order_after_fill.status,
             filled_qty: futures_filled_qty,
             avg_price: Some(futures_avg_price),
-            fee: None,
-            fee_asset: None,
+            fee: futures_order_after_fill.fee,
+            fee_asset: futures_order_after_fill.fee_asset,
         };
 
         Ok(OpenPositionReport {
@@ -274,6 +276,7 @@ impl ManualStrategy {
                 side: OrderSide::Sell,
                 amount: OrderAmount::Base(params.qty),
                 client_order_id: params.client_order_id_prefix.as_ref().map(|p| format!("{p}-sell")),
+                reduce_only: false,
                 dry_run: true,
             };
             let buy_req = MarketOrderRequest {
@@ -281,6 +284,7 @@ impl ManualStrategy {
                 side: OrderSide::Buy,
                 amount: OrderAmount::Base(params.qty),
                 client_order_id: params.client_order_id_prefix.as_ref().map(|p| format!("{p}-buy")),
+                reduce_only: false,
                 dry_run: true,
             };
             let (sell_order, buy_order) = tokio::join!(
@@ -571,7 +575,7 @@ impl ManualStrategy {
         provider: &dyn OrderProvider,
     ) -> anyhow::Result<(OrderId, Decimal, Decimal)> {
         let mut event_stream = self.bus.subscribe::<OrderEvent>(Topic::order_event(self.name()));
-        self.submit_order(venue, symbol, side, amount, Some(client_order_id.clone()), None, None);
+        self.submit_order(venue, symbol, side, amount, false, Some(client_order_id.clone()), None, None);
 
         let order_id = self.resolve_order_id(&client_order_id).await?;
         self.wait_for_fill(&mut event_stream, timeout, &order_id, &client_order_id, provider).await
@@ -657,18 +661,7 @@ impl ManualStrategy {
         );
 
         self.order_manager
-            .handle_exchange_update(ExchangeOrderUpdate {
-                venue: trade.venue.clone(),
-                symbol: Some(trade.symbol.clone()),
-                client_order_id: trade.client_order_id.clone(),
-                exchange_order_id: Some(exchange_order_id),
-                status: result.status,
-                filled_qty: result.filled_qty,
-                avg_price: result.avg_price,
-                fee: result.fee,
-                fee_asset: result.fee_asset,
-                ts_ms: now_ms(),
-            })
+            .apply_reconciled_result(&order, &exchange_order_id, result.clone())
             .await;
 
         match tokio::time::timeout(RECONCILE_REWAIT, wait_for_order_event(event_stream, order_id)).await {
@@ -695,8 +688,8 @@ impl ManualStrategy {
             status: order.status,
             filled_qty,
             avg_price: Some(avg_price),
-            fee: None,
-            fee_asset: None,
+            fee: order.fee,
+            fee_asset: order.fee_asset,
         })
     }
 }
@@ -775,6 +768,7 @@ async fn close_leg_dry_run(
             side,
             amount: OrderAmount::Base(qty),
             client_order_id,
+            reduce_only: false,
             dry_run: true,
         })
         .await?;

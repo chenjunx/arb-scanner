@@ -126,6 +126,8 @@ mod tests {
             status: OrderStatus::Transferred,
             filled_qty: amount,
             avg_price: None,
+            fee: None,
+            fee_asset: None,
             exchange_order_id: None,
             created_at_ms,
             updated_at_ms: created_at_ms,

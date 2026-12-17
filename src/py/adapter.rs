@@ -487,7 +487,7 @@ impl StrategyContext {
     /// 提交市价单到风控层（`Strategy::submit_order`）。
     /// `base_qty`（按合约 base 单位数量）与 `quote_amount`（按计价币金额，仅部分现货支持）二选一。
     /// 返回本次订单使用的 `client_order_id`。
-    #[pyo3(signature = (venue, symbol, side, *, base_qty = None, quote_amount = None, client_order_id = None, group_id = None, metadata = None))]
+    #[pyo3(signature = (venue, symbol, side, *, base_qty = None, quote_amount = None, reduce_only = false, client_order_id = None, group_id = None, metadata = None))]
     #[allow(clippy::too_many_arguments)]
     fn submit_market_order(
         &self,
@@ -496,6 +496,7 @@ impl StrategyContext {
         side: &str,
         base_qty: Option<&Bound<'_, PyAny>>,
         quote_amount: Option<&Bound<'_, PyAny>>,
+        reduce_only: bool,
         client_order_id: Option<String>,
         group_id: Option<String>,
         metadata: Option<String>,
@@ -513,12 +514,12 @@ impl StrategyContext {
         };
         let cid = client_order_id.unwrap_or_else(|| self.adapter.generate_client_order_id());
         self.adapter
-            .submit_order(v, s, order_side, amount, Some(cid.clone()), group_id, metadata);
+            .submit_order(v, s, order_side, amount, reduce_only, Some(cid.clone()), group_id, metadata);
         Ok(cid)
     }
 
     /// 提交限价 IOC 单到风控层（`Strategy::submit_limit_ioc_order`），返回 `client_order_id`。
-    #[pyo3(signature = (venue, symbol, side, base_qty, price, *, client_order_id = None, group_id = None, metadata = None))]
+    #[pyo3(signature = (venue, symbol, side, base_qty, price, *, reduce_only = false, client_order_id = None, group_id = None, metadata = None))]
     #[allow(clippy::too_many_arguments)]
     fn submit_limit_ioc_order(
         &self,
@@ -527,6 +528,7 @@ impl StrategyContext {
         side: &str,
         base_qty: &Bound<'_, PyAny>,
         price: &Bound<'_, PyAny>,
+        reduce_only: bool,
         client_order_id: Option<String>,
         group_id: Option<String>,
         metadata: Option<String>,
@@ -537,12 +539,12 @@ impl StrategyContext {
         let px = parse_decimal_py(price, "price")?;
         let cid = client_order_id.unwrap_or_else(|| self.adapter.generate_client_order_id());
         self.adapter
-            .submit_limit_ioc_order(v, s, order_side, qty, px, Some(cid.clone()), group_id, metadata);
+            .submit_limit_ioc_order(v, s, order_side, qty, px, reduce_only, Some(cid.clone()), group_id, metadata);
         Ok(cid)
     }
 
     /// 提交 GTC 限价单到风控层（`Strategy::submit_limit_order`），返回 `client_order_id`。
-    #[pyo3(signature = (venue, symbol, side, base_qty, price, *, post_only = false, client_order_id = None, group_id = None, metadata = None))]
+    #[pyo3(signature = (venue, symbol, side, base_qty, price, *, post_only = false, reduce_only = false, client_order_id = None, group_id = None, metadata = None))]
     #[allow(clippy::too_many_arguments)]
     fn submit_limit_order(
         &self,
@@ -552,6 +554,7 @@ impl StrategyContext {
         base_qty: &Bound<'_, PyAny>,
         price: &Bound<'_, PyAny>,
         post_only: bool,
+        reduce_only: bool,
         client_order_id: Option<String>,
         group_id: Option<String>,
         metadata: Option<String>,
@@ -561,8 +564,18 @@ impl StrategyContext {
         let qty = parse_decimal_py(base_qty, "base_qty")?;
         let px = parse_decimal_py(price, "price")?;
         let cid = client_order_id.unwrap_or_else(|| self.adapter.generate_client_order_id());
-        self.adapter
-            .submit_limit_order(v, s, order_side, qty, px, post_only, Some(cid.clone()), group_id, metadata);
+        self.adapter.submit_limit_order(
+            v,
+            s,
+            order_side,
+            qty,
+            px,
+            post_only,
+            reduce_only,
+            Some(cid.clone()),
+            group_id,
+            metadata,
+        );
         Ok(cid)
     }
 
@@ -652,6 +665,17 @@ impl StrategyContext {
             .as_ref()
             .and_then(|om| om.find_by_client_order_id(client_order_id))
             .map(PyOrder::from)
+    }
+
+    /// 主动按 `client_order_id` 向交易所发起一次 REST `query_order` 查单回补并推进 `OrderManager` 权威状态。
+    /// 模拟盘未启用订单流水线（`live=False`）或未找到对应订单时返回 `None`。
+    fn reconcile_order(&self, py: Python<'_>, client_order_id: &str) -> PyResult<Option<PyOrder>> {
+        let Some(om) = self.adapter.order_manager.clone() else {
+            return Ok(None);
+        };
+        let cid = client_order_id.to_string();
+        let updated = self.run_async(py, async move { om.reconcile_by_client_id(&cid).await })?;
+        Ok(updated.map(PyOrder::from))
     }
 
     /// 列出 `OrderManager` 中的历史/在途订单；`strategy_only=True` 时只返回当前策略名下的订单。
