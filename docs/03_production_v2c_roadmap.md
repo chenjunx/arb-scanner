@@ -1,20 +1,22 @@
-# `Production_v2C` 跨所永续资金费率套利策略 — 分步实施进度计划表
+# `Production_v2C` 跨所永续资金费率套利策略 — 分步实施进度计划表（基建先行版）
 
 > **关联需求规格书**：[02_live_strategy_dev_spec.md](02_live_strategy_dev_spec.md)  
-> **维护约定**：每完成并通过验证一个里程碑（Step），立即在本文件中将对应阶段与子任务标记为 `[x] 已完成`，确保随时可查当前进度与剩余待办。
+> **当前推进原则（2026-12-17 调整）**：线上继续常驻运行 **Step 2 Shadow 模拟盘**积累多日真实样本，**期间冻结策略选币/退出口径不做修改**；开发侧**优先推进与策略参数解耦的纯底层基建模块（Step 3 ~ Step 5）**，待模拟盘观察期结束后再统一落地策略逻辑调优与实盘执行状态机（Step 6 ~ Step 7）。  
+> **维护约定**：每完成并通过验证一个里程碑（Step），立即在本文件中将对应阶段与子任务标记为 `[x] 已完成`。
 
 ---
 
 ## 一、全局里程碑进度总览
 
-| 阶段 | 里程碑名称 | 当前状态 | 核心产出与验收边界 |
-| :---: | :--- | :---: | :--- |
-| **Step 1** | **全市场只读套利信号扫描器** | ✅ **已完成** | 纯公开接口并发扫四所 3,000+ 配对、`G1~G7` 漏斗、乘数剥离与等币量凑整输出（零下单、零私钥） |
-| **Step 2** | **独立策略 Redis 账本 + Shadow 影子模拟盘** | ✅ **已完成** | 独立命名空间 `arb_scanner:strategy:...`、盘口 VWAP 模拟开平仓、真实结算点计租、`P2/P3/P4` 退出与三维归因面板 |
-| **Step 3** | **`double_taker` 双市价最小实盘闭环** | ⏳ **待开始（下一步）** | 四所 `reduce_only` 透传、真实合约可用余额接入 `G3`、双市价并发真实开平仓、单腿失败 `1s` 内自动回滚零敞口 |
-| **Step 4** | **实盘前置配置与 `P0/P1` 防爆风控加固** | ⏳ 待开始 | Pre-Flight 自动核验逐仓 `2x` & 补 `1x` 保证金、`P0` 单腿亏 `55%` 双边强平 + 24h 冷却、`P1` 每 3s ADL 币量对齐 |
-| **Step 5** | **交易所真实账单对账 + 断路器 + IM 告警** | ⏳ 待开始 | 真实资金费/手续费账单回填对账、动态 1h K 线异源黑名单、单日 `3%` 回撤断路器、飞书/TG/钉钉告警 |
-| **Step 6** | **动态 WS 盘口订阅 + `maker_taker` 一挂一吃旗舰** | ⏳ 待开始 | 四所运行期动态增删 WS 盘口（5s 断流切 REST 兜底）、四所 `LimitIoc`、`Post-Only` 满 `$15` 增量对冲状态机与拆单 |
+| 阶段 | 类别 | 里程碑名称 | 当前状态 | 核心产出与验收边界 |
+| :---: | :---: | :--- | :---: | :--- |
+| **Step 1** | 策略扫描 | **全市场只读套利信号扫描器** | ✅ **已完成** | 纯公开接口并发扫四所 3,000+ 配对、`G1~G7` 漏斗、乘数剥离与等币量凑整输出（零下单） |
+| **Step 2** | 模拟闭环 | **独立策略 Redis 账本 + Shadow 影子模拟盘** | ✅ **已完成（线上观察中）** | 独立命名空间 `arb_scanner:strategy:...`、盘口 VWAP 模拟开平仓、真实结算计租、`P2/P3/P4` 退出归因 |
+| **Step 3** | **纯基建 1** | **Rust 合约订单网关基建补齐** | ⏳ **待开始（下一步）** | 四所 `reduce_only` 透传、四所 `LimitIoc`、Binance 动态成交流解析、REST 查单回补与真实手续费暴露（**零改动策略逻辑**） |
+| **Step 4** | **纯基建 2** | **四所合约账户、逐仓保证金与账单基建** | ⏳ 待开始 | `PerpAccountProvider`（余额、逐仓保证金/强平价/风险度、单向模式核验、设逐仓 `2x` & 补保证金、签名资金费流水）+ 账户自检脚本 |
+| **Step 5** | **纯基建 3** | **运行时动态 WS 盘口引擎 + IM 告警通道基建** | ⏳ 待开始 | `ArbitrageEngine` + 四所 `FuturesSource` 运行期动态增删 Top 20 WS 盘口订阅、`LinkHealth` 鲜活度暴露、飞书/TG/钉钉通知客户端 |
+| **Step 6** | 策略+实盘 | **观察期总结调优 + `double_taker` 实盘闭环** | ⏳ 待观察后推进 | 落地模拟盘观察期调优（如 `OPT-01`）+ 串联 Step 3~5 基建上线 `DoubleTakerDriver`、`P0/P1` 实盘防爆、1s 回滚与 3% 回撤断路器 |
+| **Step 7** | 旗舰执行 | **`maker_taker` 一挂一吃实盘执行状态机** | ⏳ 待观察后推进 | 薄腿 `Post-Only` 挂单 + 满 `$15` 增量对冲 + `500ms` 基差 `< 0%` / `20s` 超时撤单残差清洗 + 大单拆分 |
 
 ---
 
@@ -30,7 +32,7 @@
 
 ---
 
-### ✅ Step 2：独立策略 Redis 账本 + Shadow 影子模拟持仓闭环（已完成）
+### ✅ Step 2：独立策略 Redis 账本 + Shadow 影子模拟持仓闭环（已完成，线上常驻观察中）
 - [x] **Rust 层物理隔离的策略 Redis 客户端**：新增 `StrategyRedisStore`（强制限定 `arb_scanner:strategy:*` 前缀，物理隔离底座 `arb_scanner:orders` / `arb_scanner:positions`，支持空闲断线自动重连，`src/py/redis_store.rs`）
 - [x] **策略私有账本与重启恢复**：实现 `StrategyLedger`（管理 `pairs`、`active_ids`、`leg_audits:*`、`funding_flows:*`、`cooldowns`）及离线同构 `InMemoryStrategyStore`（`strategies/funding_arb_v2c/ledger.py`）
 - [x] **`ShadowDriver` 真实盘口模拟执行与三维归因**：按 `maker_taker`（含 `0.01%` 对冲延迟缓冲）或 `double_taker` 口径模拟建平仓，精确核算 `租金账 + 价差账 - 四笔手续费 = 净盈亏`（`strategies/funding_arb_v2c/execution.py`）
@@ -40,41 +42,45 @@
 
 ---
 
-### ⏳ Step 3：`double_taker` 双市价最小实盘下单闭环（未完成 — 下一步）
-- [ ] **Rust 四所下单透传 `reduce_only: bool`**：在 `MarketOrderRequest` / `LimitIocOrderRequest` / `LimitOrderRequest` / `OrderRequest` 与 `Strategy` trait 新增 `reduce_only` 支持，透传 Binance (`reduceOnly`)、OKX (`reduceOnly`)、Gate (`reduce_only`)、Bitget (`reduceOnly: "YES"`)，确保平仓单绝不会反向开新仓
-- [ ] **修复 `BinanceFuturesUserDataStream` 动态选币成交解析**：当收到未在启动静态列表预注册的 USDT 永续合约成交推送时，自动还原 `Symbol::new(base, "USDT")`
-- [ ] **四所合约账户真实可用余额查询（`accounting::PerpAccountProvider`）**：在 `src/accounting/` 下为四所实现 `perp_account_balance()`（总净值、可用 USDT、未实现盈亏），接入 `G3` 门卫实盘可用保证金校验（双所可用 USDT `>= 1.05 * S_leg`）
-- [ ] **Python `DoubleTakerDriver` 实盘执行与防跛脚回滚**：双腿并发提交真实市价单并通过 `on_order_event` 追踪成交终态；任一腿拒单/超时按 `200ms` 间隔重试最多 2 次，仍失败则在 `1s` 内对已成交腿发送 `reduce_only=True` 市价回滚单恢复零敞口
-- [ ] **实盘启动仓位对账恢复**：`--live` 启动时加载 `arb_scanner:strategy:...:live:active_ids` 并与四所 `ctx.perp_position` 真实持仓交叉核验
+### ⏳ Step 3（纯基建 1 — 下一步）：Rust 合约订单网关基建补齐（不触碰当前 Shadow 策略逻辑）
+- [ ] **四所下单请求与网关透传 `reduce_only: bool`**：在 `MarketOrderRequest` / `LimitIocOrderRequest` / `LimitOrderRequest` / `OrderRequest`（带 `#[serde(default)]` 兼容旧 Redis 记录）及 `Strategy` trait 新增 `reduce_only` 参数支持（遵循 `CLAUDE.md`），透传 Binance (`reduceOnly`)、OKX (`reduceOnly`)、Gate (`reduce_only`)、Bitget (`reduceOnly: "YES"`)
+- [ ] **补齐 OKX / Gate / Bitget 永续 `LimitIoc`（限价 IOC）下单实现**：对齐 Binance 已有能力，支持带滑点保护上限的 IOC 吃单
+- [ ] **修复 `BinanceFuturesUserDataStream` 动态合约成交解析**：当收到未在启动静态列表预注册的 USDT 永续合约私有 WS 成交回报时，自动还原为 `Symbol::new(base, "USDT")`
+- [ ] **主动 REST 查单对账与订单真实手续费暴露**：在 `OrderManager` / `StrategyContext` 暴露按单主动 REST 查单回补接口（`reconcile_order`）并将交易所回报的真实手续费 `fee` / `fee_asset` 暴露到 `PyOrder` / `PyOrderEvent`
+- [ ] **PyO3 与 `MockRunner` 订单基建同步更新**：`StrategyContext` 下单方法支持 `reduce_only: bool = False`，`MockRunner` 记录并校验 `reduce_only` 行为，补齐 Rust + Python 离线单测
 
 ---
 
-### ⏳ Step 4：实盘前置配置与 `P0 / P1` 防爆风控加固（未完成）
-- [ ] **交易所 Pre-Flight 前置自动核验与配置**：启动前核验单向持仓模式（`One-Way Mode`）、自动设置目标合约逐仓模式（`Isolated`）与表观杠杆 `2x`，开仓成交后通过 `adjust_isolated_margin` 补足锁定至 `1.0x` 有效杠杆安全垫
-- [ ] **四所持仓保证金详情批量接口 `perp_positions`**：返回逐仓保证金 `isolated_margin`、标记价、强平价 `liquidation_price` 与维持保证金风险度 `margin_ratio`
-- [ ] **激活 `P0` 单边强平防爆同步双平（`proactive_derisk`）**：任一腿逐仓保证金浮亏率 `>= 55%`（或 `marginRatio >= 50%` / 距强平价 `< 25%`）时，无视最小持仓时间立即 `double_taker` 双腿 `reduce_only` 市价全平并进入 `24h` 冷却
-- [ ] **激活 `P1` 每 3 秒 ADL 自动减仓 / 异常敞口对齐（`adl_sync`）**：实时核对两所真实持仓底层币数，偏差 `> max(最小步长, 2%)` 时立即在多出的一腿发送 `reduce_only` 市价单削减对齐（若一腿归零则另一腿立即清零）
+### ⏳ Step 4（纯基建 2）：四所合约账户、逐仓保证金与资金费账单基建（不触碰当前 Shadow 策略逻辑）
+- [ ] **新增独立的 `accounting::PerpAccountProvider` trait**：不污染现货共用的 `OrderProvider`，统一封装四所永续合约账户管理接口
+- [ ] **四所合约账户余额与逐仓持仓详情查询**：实现 `perp_account_balance()`（总净值、可用 USDT、未实现盈亏）与 `perp_positions()`（批量返回持仓数量、均价、标记价、逐仓保证金 `isolated_margin`、强平价 `liquidation_price`、维持保证金风险度 `margin_ratio`、保证金模式）
+- [ ] **四所 Pre-Flight 账户模式核验与逐仓保证金调节 API**：实现单向持仓模式核验 `verify_one_way_mode()`、单合约设逐仓 + 表观杠杆 `prepare_isolated_symbol(symbol, leverage)`、以及逐仓保证金追补 `adjust_isolated_margin(symbol, amount)`
+- [ ] **暴露四所签名资金费真实账单流水至 PyO3**：在 `StrategyContext` 暴露 `funding_income(venue, symbol, start_ms)`，复用既有 `FundingFeeProvider`
+- [ ] **独立账户只读自检 CLI / 脚本**：支持在配置只读/交易 API Key 后一键核验四所账户余额、持仓模式与持仓保证金详情，完全不发任何交易单
 
 ---
 
-### ⏳ Step 5：交易所真实账单对账 + 断路器 + IM 告警（未完成）
-- [ ] **真实资金费与手续费账单对账**：定时拉取四所签名 `funding_history / income_history` 真实账单流水与订单真实手续费，精确写入 `funding_flows` 与 `PairPosition` 三维归因字段（替代理论估算）
-- [ ] **动态异源指数黑名单巡检**：每小时拉取候选对过去 24h 的 1h K 线收盘价，若两所单币价格中位比值 `> 1.03` 自动加入动态黑名单
-- [ ] **账户级全局断路器**：单日全账户总净值回撤 `>= 3.0%` 自动暂停开新仓 `24h`；连续 `2` 次对冲回滚异常自动写入全局 Kill-Switch 锁定并告警
-- [ ] **外部 IM 实时推送**：支持 Telegram / 飞书 / 钉钉 Webhook 推送建平仓归因战报、`P0/P1/P2` 风控动作与断路器最高级别告警
+### ⏳ Step 5（纯基建 3）：运行时动态 WebSocket 盘口订阅引擎 + IM 告警通知通道基建
+- [ ] **运行时动态增删 WS 盘口订阅**：改造 `ArbitrageEngine`、`PyStrategyAdapter` 与四所 `FuturesSource`（Binance / OKX / Gate / Bitget），支持运行期按需 `subscribe_order_book` / `unsubscribe_order_book`（仅订候选币与持仓币的 Top 20 盘口，告别启动静态锁死）
+- [ ] **行情链路健康度（`LinkHealthMonitor`）细粒度暴露**：向 Python `StrategyContext` 暴露单所/单合约盘口最新帧延迟 `order_book_age_ms(venue, symbol)`，支撑“WS 断流 `> 5s` 自动无感回退 REST `fetch_order_book`”
+- [ ] **独立 IM 告警推送模块（`notifier.py`）**：封装 Telegram / 飞书 / 钉钉 Webhook 消息发送、限频聚合与连通性测试命令行开关（`--test-notify`），暂不介入运行中的 Shadow 逻辑
 
 ---
 
-### ⏳ Step 6：运行时动态 WS 盘口订阅 + `maker_taker` 一挂一吃旗舰执行器（未完成）
-- [ ] **四所运行时动态增删 WebSocket 盘口订阅**：改造 `ArbitrageEngine` 与四所 `FuturesSource` 支持运行期动态 `SUBSCRIBE / UNSUBSCRIBE`（仅订阅粗筛入围候选与活跃持仓的 Top 20 实时盘口）
-- [ ] **WS 断流 5 秒自动切 REST 兜底**：`LinkHealthMonitor` 检测到某所 WS 断流 `> 5s` 时暂停该所新开仓，并自动回退至 Step 1 的 `fetch_order_book` REST 通道继续守护存量持仓平仓
-- [ ] **补齐四所 `LimitIoc` 与 1 秒 REST 查单回补**：补齐 OKX / Gate / Bitget 带 `0.5%` 滑点保护上限的 `LimitIoc` 下单及 `OrderManager` 1s REST 轮询兜底防私有 WS 丢包
-- [ ] **`MakerTakerDriver` 一挂一吃状态机与大单拆分**：实现薄腿 `GTX / Post-Only` 盘口一档挂单（拒单最多重挂 2 次）+ 部分成交满 `$15` 立即触发厚腿 Taker 增量对冲 + 等待期每 `500ms` 检查顺风基差 `< 0.00%` 或满 `20s` 超时撤单与残余零头清洗（大资金单腿 `> $2,500` 自动分拆 2~3 笔）
+### ⏳ Step 6（待模拟盘观察期结束后推进）：策略逻辑定型调优 + `double_taker` 实盘闭环
+- [ ] **模拟盘多日账单复盘与策略调优落地**：基于观察期真实数据拍板并落地策略规则微调（含下方 Backlog 中的 `OPT-01`、动态 24h 1h-K 线异源黑名单巡检等）
+- [ ] **组装 `DoubleTakerDriver` 与防跛脚 `1s` 回滚状态机**：调用 Step 3 基建并发提交双腿市价/保护限价 IOC 单；单腿失败重试 2 次（间隔 `200ms`），仍失败则在 `1s` 内用 `reduce_only=True` 市价平掉已成交腿恢复零敞口
+- [ ] **串联实盘风控闭环（Pre-Flight + `G3` 真实余额 + `P0` + `P1` + 真实账单对账 + 断路器）**：直接调用 Step 4/5 已就绪的账户/保证金/告警基建，激活启动 Pre-Flight、开仓补 `1x` 保证金、`P0`（55% 保证金浮亏双平 + 24h 冷却）、`P1`（每 3s ADL 币量对齐）、真实资金费/手续费回填对账及单日 `3%` 回撤断路器
 
 ---
 
-## 三、Shadow 实盘模拟观察与待优化项记录（Backlog）
+### ⏳ Step 7（最终旗舰）：`maker_taker` 一挂一吃实盘执行状态机
+- [ ] **`MakerTakerDriver` 状态机与大单自动拆分**：基于 Step 3 的 `Post-Only` / `LimitIoc` 与 Step 5 的动态实时 WS 盘口，实现薄腿 `GTX / Post-Only` 盘口一档挂单（拒单重挂 `<= 2` 次）+ 部分成交满 `$15`（可按小资金档位配置）立即触发厚腿 Taker 增量对冲 + 等待期每 `500ms` 检查顺风基差 `< 0.00%` 或满 `20s` 超时撤单与残余零头清洗（大资金单腿 `> $2,500` 自动拆单）
 
-- [ ] **OPT-01：短结算周期（`1h / 2h / 4h`）合约的 `P4` 费率倒挂提前解锁退出**（2026-12-17 观察记录，继续观察确认后再改）：
-  - **现象**：在首晚 15h 模拟盘数据中，`ARK-0004` 与 `BARD-0003`（均为 `1h` 高频结算合约）开仓 1~2 小时后资金费率发生反转倒挂，但因 `min_hold_hours: 8`（按传统 `8h` 周期设计）锁住了 `P4`（`fr_decay` / `fr_pre_settle`），导致仓位在里面多承受了 5~6 次 `1h` 反向扣费，直到刚满 `8.00h` 才触发 `fr_decay` 平仓（`ARK-0004` 期间租金亏损 `-$0.6319`）。
-  - **备选优化方案**：将 `P4` 倒挂防线的解锁条件由固定 `8 小时` 改为按合约实际结算周期自适应——例如**至少经历过 `1 ~ 2` 轮实际结算（`1h` 币满 `2h`、`2h` 币满 `2~4h`、`4h` 币满 `4h`、`8h` 币满 `8h`）后**，若连续两轮已结算净租金 `< 0` 或距下一轮结算 `<= 15m` 预测严重倒挂（`fr_pre_settle`），即允许提前平仓止血，不再硬扛满 8 小时。
+---
+
+## 三、Shadow 模拟盘观察记录与策略待优化 Backlog（观察期内只记录、暂不改策略代码）
+
+- [ ] **OPT-01：短结算周期（`1h / 2h / 4h`）合约的 `P4` 费率倒挂提前解锁退出**（2026-12-17 记录）：
+  - **现象**：首晚 15h 模拟盘中，`ARK-0004` 与 `BARD-0003`（`1h` 结算合约）开仓 1~2h 后费率反转倒挂，但被 `min_hold_hours: 8` 锁住 `P4`，多承受了 5~6 次 `1h` 反向扣费直到满 `8.00h` 才退出。
+  - **备选方案**：区分“微幅波动鸡肋仓”（保留最短持仓防刷手续费）与“明显反向出血倒挂仓”（只要已吃过 `>= 1` 次结算，若预测单次倒贴超平仓摩擦或连续净付租，无视 `8h` 限制提前平仓止血）。待多观察几天样本后在 **Step 6** 统一拍板调整。
