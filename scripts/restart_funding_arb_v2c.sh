@@ -3,7 +3,7 @@
 #
 # 用法：
 #   ./scripts/restart_funding_arb_v2c.sh             # 编译(如需)并后台启动/重启 Shadow 模拟盘守护进程
-#   ./scripts/restart_funding_arb_v2c.sh --status    # 查看 Redis 中当前 Shadow 持仓与三维归因总账
+#   ./scripts/restart_funding_arb_v2c.sh --status    # 查看 Redis 中 Shadow 账单 + 四所实盘合约账户金额/模式只读面板
 #   ./scripts/restart_funding_arb_v2c.sh --stop      # 优雅停止正在运行的进程
 #   ./scripts/restart_funding_arb_v2c.sh --scan-once # 只执行一次即时全市场扫描并打印结果（不动后台进程）
 
@@ -31,12 +31,34 @@ if [[ ! -x "$PYTHON_BIN" ]]; then
     exit 1
 fi
 
+ensure_pyo3_up_to_date() {
+    if "$PYTHON_BIN" -c "import arb_scanner; assert hasattr(arb_scanner, 'PyPerpAccountBalance')" >/dev/null 2>&1; then
+        return
+    fi
+    echo "[增量构建] 检测到新版 Rust 合约账户 PyO3 绑定尚未安装至 .venv，正在编译更新 (不影响后台运行中的进程)..."
+    if [[ -x "$ROOT_DIR/.venv/bin/maturin" ]]; then
+        "$ROOT_DIR/.venv/bin/maturin" develop --release
+    elif command -v maturin >/dev/null 2>&1; then
+        maturin develop --release
+    else
+        "$PYTHON_BIN" -m maturin develop --release
+    fi
+}
+
 case "${1:-}" in
     --status)
-        exec "$PYTHON_BIN" strategies/run_funding_arb_v2c.py --config "$CONFIG" --status
+        if [[ -z "${BINANCE_API_KEY:-}${OKX_API_KEY:-}${GATE_API_KEY:-}${BITGET_API_KEY:-}" && -f "$ROOT_DIR/.env" ]]; then
+            set -a
+            # shellcheck disable=SC1091
+            source "$ROOT_DIR/.env"
+            set +a
+        fi
+        ensure_pyo3_up_to_date
+        exec "$PYTHON_BIN" strategies/run_funding_arb_v2c.py --config "$CONFIG" --status "${@:2}"
         ;;
     --scan-once)
-        exec "$PYTHON_BIN" strategies/run_funding_arb_v2c.py --config "$CONFIG" --once
+        ensure_pyo3_up_to_date
+        exec "$PYTHON_BIN" strategies/run_funding_arb_v2c.py --config "$CONFIG" --once "${@:2}"
         ;;
 esac
 

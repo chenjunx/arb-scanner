@@ -1,8 +1,12 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass, field
+from decimal import Decimal
+import os
 import sys
 from pathlib import Path
+from typing import Optional
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
@@ -11,6 +15,7 @@ if str(PROJECT_ROOT) not in sys.path:
 import arb_scanner  # noqa: E402
 from strategies.funding_arb_v2c.config import (  # noqa: E402
     StrategyConfig,
+    display_exchange_name,
     load_strategy_config,
 )
 from strategies.funding_arb_v2c.ledger import (  # noqa: E402
@@ -152,7 +157,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--status",
         action="store_true",
-        help="查看独立 Redis 策略命名空间中的当前 Shadow 活跃持仓、历史平仓与三维归因账单后立即退出",
+        help="查看独立 Redis 策略命名空间中的 Shadow 账单，并只读巡检四所实盘合约账户金额、持仓模式与账单接口后退出",
+    )
+    parser.add_argument(
+        "--no-accounts",
+        action="store_true",
+        help="配合 --status 使用：仅打印 Redis Shadow 模拟账单，跳过四所实盘合约账户只读查询",
     )
     parser.add_argument(
         "--reset-shadow",
@@ -217,6 +227,256 @@ def _clear_shadow_namespace(ledger: StrategyLedger) -> None:
         ledger.backend.delete(sub)
 
 
+_REQUIRED_ENV_VARS: dict[str, tuple[str, ...]] = {
+    "binance_futures": ("BINANCE_API_KEY", "BINANCE_API_SECRET"),
+    "okx_futures": ("OKX_API_KEY", "OKX_API_SECRET", "OKX_API_PASSPHRASE"),
+    "gate_futures": ("GATE_API_KEY", "GATE_API_SECRET"),
+    "bitget_futures": ("BITGET_API_KEY", "BITGET_API_SECRET", "BITGET_API_PASSPHRASE"),
+}
+
+
+@dataclass
+class _VenueAccountSnapshot:
+    venue: str
+    status: str  # "PASS" | "SKIP" | "FAIL"
+    reason: str = ""
+    write_lock_ok: bool = False
+    one_way_ok: bool = False
+    balance: Optional[arb_scanner.PyPerpAccountBalance] = None
+    positions: Optional[list[arb_scanner.PyPerpPosition]] = None
+    funding_probe_symbol: str = "BTC/USDT"
+    funding_records: Optional[list[arb_scanner.PyFundingIncome]] = None
+    errors: list[str] = field(default_factory=list)
+
+
+def _classify_venue_env(venue: str, environ: dict[str, str] | None = None) -> tuple[str, list[str]]:
+    env_map = environ if environ is not None else os.environ
+    required = _REQUIRED_ENV_VARS.get(venue, ())
+    missing = [k for k in required if not env_map.get(k, "").strip()]
+    if not missing:
+        return "READY", []
+    if len(missing) == len(required):
+        return "ALL_MISSING", missing
+    return "PARTIAL_MISSING", missing
+
+
+class _ReadOnlyAccountStatusProbe:
+    """仅在 `--status` 下运行一次即退出的 100% 只读实盘合约账户巡检器。"""
+
+    name = "funding_arb_v2c_status_account_probe"
+
+    def __init__(self, target_venues: list[str], lookback_hours: int = 168) -> None:
+        self.target_venues = target_venues
+        self.lookback_hours = lookback_hours
+        self.snapshots: dict[str, _VenueAccountSnapshot] = {}
+
+    def init(self, ctx: arb_scanner.StrategyContext) -> None:
+        start_ms = max(0, ctx.now_ms() - self.lookback_hours * 3600 * 1000)
+
+        for venue in self.target_venues:
+            errs: list[str] = []
+            write_lock_ok = True
+
+            if not ctx.is_live:
+                for fn_name, call in (
+                    ("prepare_isolated_symbol", lambda v=venue: ctx.prepare_isolated_symbol(v, "BTC/USDT", 2)),
+                    ("adjust_isolated_margin", lambda v=venue: ctx.adjust_isolated_margin(v, "BTC/USDT", "1")),
+                ):
+                    try:
+                        call()
+                        write_lock_ok = False
+                        errs.append(f"安全锁异常: {fn_name} 在 live=False 下未被拦截")
+                    except RuntimeError as exc:
+                        if "disabled when EngineRunner(live=False)" not in str(exc):
+                            write_lock_ok = False
+                            errs.append(f"安全锁返回异常错误 ({fn_name}): {exc}")
+
+            one_way_ok = False
+            try:
+                ctx.verify_one_way_mode(venue)
+                one_way_ok = True
+            except Exception as exc:  # noqa: BLE001
+                errs.append(f"持仓模式核验未通过: {exc}")
+
+            bal: Optional[arb_scanner.PyPerpAccountBalance] = None
+            try:
+                bal = ctx.perp_account_balance(venue)
+            except Exception as exc:  # noqa: BLE001
+                errs.append(f"余额查询失败: {exc}")
+
+            positions: Optional[list[arb_scanner.PyPerpPosition]] = None
+            try:
+                positions = ctx.perp_positions(venue)
+            except Exception as exc:  # noqa: BLE001
+                errs.append(f"持仓查询失败: {exc}")
+
+            probe_sym = positions[0].symbol if positions else "BTC/USDT"
+            funding_records: Optional[list[arb_scanner.PyFundingIncome]] = None
+            try:
+                funding_records = ctx.funding_income(venue, probe_sym, start_ms=start_ms)
+            except Exception as exc:  # noqa: BLE001
+                errs.append(f"资金费账单查询失败({probe_sym}): {exc}")
+
+            self.snapshots[venue] = _VenueAccountSnapshot(
+                venue=venue,
+                status="PASS" if not errs else "FAIL",
+                write_lock_ok=write_lock_ok,
+                one_way_ok=one_way_ok,
+                balance=bal,
+                positions=positions,
+                funding_probe_symbol=probe_sym,
+                funding_records=funding_records,
+                errors=errs,
+            )
+
+        ctx.request_stop()
+
+
+def format_live_perp_accounts_report(
+    config: StrategyConfig,
+    *,
+    proxy: str | None = None,
+    runner_override: object | None = None,
+    environ: dict[str, str] | None = None,
+) -> str:
+    """只读查询已配置 API Key 的四家永续合约账户真实金额、单向模式、活跃持仓与资金费账单连通性。"""
+    lines: list[str] = []
+    lines.append("=" * 96)
+    lines.append("[Step 4 四所实盘合约账户只读巡检面板] (100% 只读查询 | live=False 写锁开启)")
+
+    if not hasattr(arb_scanner, "PyPerpAccountBalance"):
+        lines.append("  [提示] 当前虚拟环境的 arb_scanner 扩展尚未编译包含 Step 4 账户接口，请先执行 maturin develop --release")
+        lines.append("=" * 96)
+        return "\n".join(lines)
+
+    venues: list[str] = []
+    for raw_v in config.enabled_venues:
+        norm_v = arb_scanner.normalize_perp_venue(raw_v)
+        if norm_v not in venues:
+            venues.append(norm_v)
+
+    ordered: dict[str, _VenueAccountSnapshot] = {}
+    ready_venues: list[str] = []
+
+    if runner_override is not None:
+        ready_venues = list(venues)
+    else:
+        for venue in venues:
+            env_state, missing = _classify_venue_env(venue, environ=environ)
+            if env_state == "ALL_MISSING":
+                ordered[venue] = _VenueAccountSnapshot(
+                    venue=venue,
+                    status="SKIP",
+                    reason=f"未配置 API Key ({', '.join(missing)})",
+                )
+            elif env_state == "PARTIAL_MISSING":
+                ordered[venue] = _VenueAccountSnapshot(
+                    venue=venue,
+                    status="FAIL",
+                    errors=[f"环境变量缺失 ({', '.join(missing)})"],
+                )
+            else:
+                ready_venues.append(venue)
+
+    if ready_venues:
+        probe = _ReadOnlyAccountStatusProbe(ready_venues)
+        if runner_override is not None:
+            runner_override.run(probe)  # type: ignore[attr-defined]
+        else:
+            cfgs = [arb_scanner.VenueConfig(v, symbols=[]) for v in ready_venues]
+            runner = arb_scanner.EngineRunner(
+                cfgs,
+                live=False,
+                proxy=proxy,
+                report_interval_secs=0,
+                funding_interval_secs=0,
+                timer_interval_ms=None,
+            )
+            runner.run(probe)
+        ordered.update(probe.snapshots)
+
+    total_equity = Decimal("0")
+    total_wallet = Decimal("0")
+    total_avail = Decimal("0")
+    total_upnl = Decimal("0")
+    total_positions = 0
+    queried_count = 0
+    passed_count = skipped_count = failed_count = 0
+
+    lines.append("-" * 96)
+    for venue in venues:
+        snap = ordered[venue]
+        disp = display_exchange_name(venue)
+        if snap.status == "SKIP":
+            skipped_count += 1
+            lines.append(f"  [SKIP] {disp:<12} ({venue}) | {snap.reason}")
+            continue
+
+        if snap.status == "PASS":
+            passed_count += 1
+        else:
+            failed_count += 1
+
+        mode_txt = "单向合规" if snap.one_way_ok else "模式需调整"
+        if snap.balance is not None:
+            b = snap.balance
+            eq = Decimal(b.total_equity_usdt_str)
+            wal = Decimal(b.wallet_balance_usdt_str)
+            av = Decimal(b.available_usdt_str)
+            up = Decimal(b.unrealized_pnl_usdt_str)
+            queried_count += 1
+            total_equity += eq
+            total_wallet += wal
+            total_avail += av
+            total_upnl += up
+            bal_txt = (
+                f"总净值=${eq:.4f} | 钱包=${wal:.4f} | 可用=${av:.4f} | 浮盈亏=${up:+.4f} USDT"
+            )
+        else:
+            bal_txt = "金额=查询失败"
+
+        if snap.positions is not None:
+            total_positions += len(snap.positions)
+            pos_txt = f"实盘持仓={len(snap.positions)} 笔"
+        else:
+            pos_txt = "实盘持仓=查询失败"
+
+        if snap.funding_records is not None:
+            fsum = sum((Decimal(r.income_str) for r in snap.funding_records), Decimal("0"))
+            bill_txt = f"7d账单({snap.funding_probe_symbol})={len(snap.funding_records)}笔(${fsum:+.4f})"
+        else:
+            bill_txt = f"7d账单({snap.funding_probe_symbol})=失败"
+
+        lines.append(
+            f"  [{snap.status}] {disp:<12} | {bal_txt} | {mode_txt} | {pos_txt} | {bill_txt}"
+        )
+        for err in snap.errors:
+            lines.append(f"         !! {err}")
+        if snap.positions:
+            for pos in snap.positions:
+                lev = f"{pos.leverage_str}x" if pos.leverage_str is not None else "-"
+                iso = f"${Decimal(pos.isolated_margin_usdt_str):.4f}" if pos.isolated_margin_usdt_str is not None else "-"
+                liq = pos.liquidation_price_str or "-"
+                mr = f"{Decimal(pos.margin_ratio_str) * Decimal('100'):.2f}%" if pos.margin_ratio_str is not None else "-"
+                lines.append(
+                    f"         -> {pos.symbol:<14} 净数量={pos.net_qty_str} | 均价={pos.entry_price_str} "
+                    f"| 标记价={pos.mark_price_str} | 浮盈亏=${Decimal(pos.unrealized_pnl_usdt_str):+.4f} "
+                    f"| 模式={pos.margin_mode}({lev}) | 逐仓本金={iso} | 强平价={liq} | 风险度={mr}"
+                )
+
+    lines.append("-" * 96)
+    if queried_count > 0:
+        lines.append(
+            f"四所实盘账户合计 ({queried_count}/{len(venues)} 所已接入): "
+            f"总净值 = ${total_equity:.4f} USDT | 钱包总额 = ${total_wallet:.4f} USDT | "
+            f"可用总额 = ${total_avail:.4f} USDT | 总浮盈亏 = ${total_upnl:+.4f} USDT | "
+            f"实盘活跃持仓 = {total_positions} 笔"
+        )
+    lines.append(f"账户自检汇总: {passed_count} 通过 | {skipped_count} 未配Key跳过 | {failed_count} 需关注")
+    lines.append("=" * 96)
+    return "\n".join(lines)
+
+
 def main() -> None:
     args = parse_args()
     cfg_path = Path(args.config)
@@ -231,6 +491,9 @@ def main() -> None:
     if args.status:
         ledger = _open_redis_shadow_ledger(config, args.redis_url)
         print(format_shadow_status_report(ledger, config))
+        if not args.no_accounts:
+            print()
+            print(format_live_perp_accounts_report(config, proxy=args.proxy))
         return
 
     if args.shadow:

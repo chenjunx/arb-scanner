@@ -542,3 +542,36 @@ def test_engine_runner_live_false_blocks_isolated_margin_write_ops() -> None:
     assert checks["blocked"] is True
 
 
+def test_status_live_perp_accounts_report_formats_balances_and_modes() -> None:
+    from strategies.funding_arb_v2c.config import StrategyConfig
+    from strategies.run_funding_arb_v2c import format_live_perp_accounts_report
+
+    b_cfg = arb.MockVenueConfig("binanceusdm", ["BTC/USDT"], tick_interval_ms=0)
+    b_cfg.set_account_balance(Decimal("320.5"), available_usdt=Decimal("300.25"), unrealized_pnl_usdt=Decimal("1.5"))
+    b_cfg.set_funding_income("BTC/USDT", [(Decimal("0.42"), arb.now_ms() - 3600_000, 1)])
+
+    o_cfg = arb.MockVenueConfig("okx", ["BTC/USDT"], tick_interval_ms=0)
+    o_cfg.set_account_balance(Decimal("280.0"))
+
+    g_cfg = arb.MockVenueConfig("gate", ["BTC/USDT"], tick_interval_ms=0)
+    g_cfg.set_account_balance(Decimal("200.0"))
+    g_cfg.set_one_way_mode(False)
+
+    bg_cfg = arb.MockVenueConfig("bitget", ["BTC/USDT"], tick_interval_ms=0)
+    bg_cfg.set_account_balance(Decimal("199.5"))
+
+    mock_runner = arb.MockRunner([b_cfg, o_cfg, g_cfg, bg_cfg], timer_interval_ms=None, max_runtime_ms=2000)
+    report = format_live_perp_accounts_report(StrategyConfig(), runner_override=mock_runner)
+
+    assert "[PASS] binanceusdm" in report
+    assert "总净值=$322.0000" in report
+    assert "[FAIL] gate" in report
+    assert "模式需调整" in report
+    assert "四所实盘账户合计 (4/4 所已接入): 总净值 = $1001.5000 USDT" in report
+    assert "3 通过 | 0 未配Key跳过 | 1 需关注" in report
+
+    # 无环境变量时应优雅跳过而不报错
+    skip_report = format_live_perp_accounts_report(StrategyConfig(), environ={})
+    assert "0 通过 | 4 未配Key跳过 | 0 需关注" in skip_report
+
+

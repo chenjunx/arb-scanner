@@ -14,7 +14,7 @@
 | **Step 1** | 策略扫描 | **全市场只读套利信号扫描器** | ✅ **已完成** | 纯公开接口并发扫四所 3,000+ 配对、`G1~G7` 漏斗、乘数剥离与等币量凑整输出（零下单） |
 | **Step 2** | 模拟闭环 | **独立策略 Redis 账本 + Shadow 影子模拟盘** | ✅ **已完成（线上观察中）** | 独立命名空间 `arb_scanner:strategy:...`、盘口 VWAP 模拟开平仓、真实结算计租、`P2/P3/P4` 退出归因 |
 | **Step 3** | **纯基建 1** | **Rust 合约订单网关基建补齐** | ✅ **已完成** | 四所 `reduce_only` 透传、四所 `LimitIoc`、Binance 动态成交流解析、REST 查单回补与真实手续费暴露（**零改动策略逻辑**） |
-| **Step 4** | **纯基建 2** | **四所合约账户、逐仓保证金与账单基建** | ✅ **已完成** | `PerpAccountProvider`（余额、逐仓保证金/强平价/风险度、单向模式核验、设逐仓 `2x` & 补保证金、签名资金费流水）+ 账户自检脚本 |
+| **Step 4** | **纯基建 2** | **四所合约账户、逐仓保证金与账单基建** | ✅ **已完成** | `PerpAccountProvider`（余额、逐仓保证金/强平价/风险度、单向模式核验、设逐仓 `2x` & 补保证金、签名资金费流水）+ `--status` 实盘账户只读面板 |
 | **Step 5** | **纯基建 3** | **运行时动态 WS 盘口引擎 + IM 告警通道基建** | ⏳ **待开始（下一步）** | `ArbitrageEngine` + 四所 `FuturesSource` 运行期动态增删 Top 20 WS 盘口订阅、`LinkHealth` 鲜活度暴露、飞书/TG/钉钉通知客户端 |
 | **Step 6** | 实盘闭环 | **`double_taker` 实盘执行与 `P0/P1` 风控闭环** | ⏳ 待开始 | 按原规格书串联 Step 3~5 基建上线 `DoubleTakerDriver`、24h K 线异源黑名单巡检、`P0/P1` 实盘防爆、1s 回滚与 3% 回撤断路器 |
 | **Step 7** | 旗舰执行 | **`maker_taker` 一挂一吃实盘执行状态机** | ⏳ 待观察后推进 | 薄腿 `Post-Only` 挂单 + 满 `$15` 增量对冲 + `500ms` 基差 `< 0%` / `20s` 超时撤单残差清洗 + 大单拆分 |
@@ -57,7 +57,7 @@
 - [x] **四所合约账户余额与逐仓持仓详情查询**：实现 `perp_account_balance()`（总净值、可用 USDT、未实现盈亏）与 `perp_positions()`（批量返回持仓数量、均价、标记价、逐仓保证金 `isolated_margin`、强平价 `liquidation_price`、归一化维持保证金风险度 `margin_ratio`、保证金模式；含 Binance `isolatedWallet` 口径与 OKX `1/mgnRatio` 反转对齐）
 - [x] **四所 Pre-Flight 账户模式核验与逐仓保证金调节 API**：实现单向持仓与联合保证金核验 `verify_one_way_mode()`、单合约设逐仓 + 表观杠杆 `prepare_isolated_symbol(symbol, leverage)`、以及逐仓保证金追补 `adjust_isolated_margin(symbol, amount)`，并在 `EngineRunner(live=False)` 下内置写操作安全锁
 - [x] **暴露四所签名资金费真实账单流水至 PyO3**：在 `StrategyContext` 暴露 `funding_income(venue, symbol, start_ms)`，复用既有 `FundingFeeProvider`，并在 `MockRunner` 完整支持离线沙箱测试
-- [x] **独立账户只读自检 CLI / 脚本**：提供 Rust 子命令 `arb-scanner check-perp-accounts` 与 Python 脚本 `scripts/check_perp_accounts.py`，一键只读核验四所账户余额、单向持仓/保证金模式与活跃持仓详情（Rust 641 项 + `pytest` 18 项单测全绿）
+- [x] **集成账户只读巡检至既有 `--status` 面板与 CLI**：直接在 `./scripts/restart_funding_arb_v2c.sh --status`（及 Rust 子命令 `arb-scanner check-perp-accounts`）中只读输出四所账户金额、单向持仓/保证金模式、活跃持仓详情与真实资金费账单连通性，不额外增加冗余脚本（Rust 641 项 + `pytest` 19 项单测全绿）
 
 ---
 
