@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """
-四家 USDT 永续合约交易所只读账户准入自检脚本（Python PyO3 链路）。
+四家 USDT 永续合约交易所只读账户准入与账单基建自检脚本（Python PyO3 链路）。
 
 通过 `arb_scanner.EngineRunner(live=False)`（零 WS 订阅、零 Redis 连接、写操作安全锁开启）
 对已配置 API Key 的永续交易所依次执行 100% 只读校验：
-1. `ctx.verify_one_way_mode(venue)`：核验单向持仓模式与联合保证金合规性；
-2. `ctx.perp_account_balance(venue)`：读取 USDT 钱包余额、总净值、可用余额与未实现盈亏；
-3. `ctx.perp_positions(venue)`：巡检当前所有非零活跃持仓与逐仓保证金/强平风险度。
+1. 写操作安全锁核验：在加载真实 API Key 的情况下确认 `prepare_isolated_symbol` / `adjust_isolated_margin` 被 `live=False` 硬性拦截；
+2. `ctx.verify_one_way_mode(venue)`：核验单向持仓模式与联合保证金合规性；
+3. `ctx.perp_account_balance(venue)`：读取 USDT 钱包余额、总净值、可用余额与未实现盈亏；
+4. `ctx.perp_positions(venue)`：巡检当前所有非零活跃持仓与逐仓保证金/强平风险度；
+5. `ctx.funding_income(venue, symbol, start_ms)`：验证四所签名资金费账单 REST 接口鉴权与解析。
 
 用法示例：
   python scripts/check_perp_accounts.py
@@ -16,9 +18,10 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass, field
+from decimal import Decimal
 import os
 import sys
-from dataclasses import dataclass, field
 from typing import Optional
 
 import arb_scanner as arb
@@ -36,8 +39,13 @@ class VenueCheckResult:
     venue: str
     status: str  # "PASS" | "SKIP" | "FAIL"
     reason: str = ""
+    write_lock_ok: bool = False
+    one_way_ok: bool = False
     balance: Optional[arb.PyPerpAccountBalance] = None
-    positions: list[arb.PyPerpPosition] = field(default_factory=list)
+    positions: Optional[list[arb.PyPerpPosition]] = None
+    funding_probe_symbol: str = "BTC/USDT"
+    funding_records: Optional[list[arb.PyFundingIncome]] = None
+    errors: list[str] = field(default_factory=list)
 
 
 def parse_venues(raw: str) -> list[str]:
@@ -67,35 +75,87 @@ def classify_env(venue: str) -> tuple[str, list[str]]:
 class _ReadOnlyPreFlightStrategy:
     name = "perp_account_preflight_check"
 
-    def __init__(self, target_venues: list[str]) -> None:
+    def __init__(self, target_venues: list[str], funding_symbol: str, funding_lookback_hours: int) -> None:
         self.target_venues = target_venues
+        self.funding_symbol = funding_symbol
+        self.funding_lookback_hours = funding_lookback_hours
         self.results: dict[str, VenueCheckResult] = {}
 
     def init(self, ctx: arb.StrategyContext) -> None:
         assert ctx.is_live is False, "pre-flight check must always run with EngineRunner(live=False)"
+        start_ms = max(0, ctx.now_ms() - self.funding_lookback_hours * 3600 * 1000)
+
         for venue in self.target_venues:
+            errs: list[str] = []
+            write_lock_ok = True
+
+            # 1) 验证带真实 Key 时 EngineRunner(live=False) 写操作安全锁必须生效
+            try:
+                ctx.prepare_isolated_symbol(venue, "BTC/USDT", 2)
+                write_lock_ok = False
+                errs.append("SAFETY LOCK BROKEN: prepare_isolated_symbol did not raise RuntimeError in live=False")
+            except RuntimeError as exc:
+                if "disabled when EngineRunner(live=False)" not in str(exc):
+                    write_lock_ok = False
+                    errs.append(f"unexpected error from prepare_isolated_symbol lock: {exc}")
+
+            try:
+                ctx.adjust_isolated_margin(venue, "BTC/USDT", "1")
+                write_lock_ok = False
+                errs.append("SAFETY LOCK BROKEN: adjust_isolated_margin did not raise RuntimeError in live=False")
+            except RuntimeError as exc:
+                if "disabled when EngineRunner(live=False)" not in str(exc):
+                    write_lock_ok = False
+                    errs.append(f"unexpected error from adjust_isolated_margin lock: {exc}")
+
+            # 2) 只读核验单向持仓与联合保证金合规性（失败也不中断后续余额/持仓/账单探测）
+            one_way_ok = False
             try:
                 ctx.verify_one_way_mode(venue)
-                bal = ctx.perp_account_balance(venue)
-                positions = ctx.perp_positions(venue)
-                self.results[venue] = VenueCheckResult(
-                    venue=venue,
-                    status="PASS",
-                    balance=bal,
-                    positions=positions,
-                )
+                one_way_ok = True
             except Exception as exc:  # noqa: BLE001
-                self.results[venue] = VenueCheckResult(
-                    venue=venue,
-                    status="FAIL",
-                    reason=str(exc),
-                )
+                errs.append(f"verify_one_way_mode: {exc}")
+
+            # 3) 只读查询 USDT 账户净值快照
+            bal: Optional[arb.PyPerpAccountBalance] = None
+            try:
+                bal = ctx.perp_account_balance(venue)
+            except Exception as exc:  # noqa: BLE001
+                errs.append(f"perp_account_balance: {exc}")
+
+            # 4) 只读批量查询当前非零活跃持仓与逐仓风险详情
+            positions: Optional[list[arb.PyPerpPosition]] = None
+            try:
+                positions = ctx.perp_positions(venue)
+            except Exception as exc:  # noqa: BLE001
+                errs.append(f"perp_positions: {exc}")
+
+            # 5) 只读验证签名真实资金费账单接口（优先探测当前活跃持仓币种，无持仓则探测 BTC/USDT）
+            probe_sym = positions[0].symbol if positions else self.funding_symbol
+            funding_records: Optional[list[arb.PyFundingIncome]] = None
+            try:
+                funding_records = ctx.funding_income(venue, probe_sym, start_ms=start_ms)
+            except Exception as exc:  # noqa: BLE001
+                errs.append(f"funding_income({probe_sym}): {exc}")
+
+            self.results[venue] = VenueCheckResult(
+                venue=venue,
+                status="PASS" if not errs else "FAIL",
+                write_lock_ok=write_lock_ok,
+                one_way_ok=one_way_ok,
+                balance=bal,
+                positions=positions,
+                funding_probe_symbol=probe_sym,
+                funding_records=funding_records,
+                errors=errs,
+            )
+
         ctx.request_stop()
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Read-only pre-flight account check for Binance/OKX/Gate/Bitget USDT perpetuals."
+        description="Read-only pre-flight account & funding-bill check for Binance/OKX/Gate/Bitget USDT perpetuals."
     )
     parser.add_argument(
         "--venues",
@@ -116,6 +176,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--proxy",
         default=None,
         help="Optional HTTP/HTTPS proxy URL (defaults to HTTPS_PROXY / HTTP_PROXY env vars)",
+    )
+    parser.add_argument(
+        "--funding-symbol",
+        default="BTC/USDT",
+        help="Fallback symbol to probe signed funding_income bill endpoint when flat (default: BTC/USDT)",
+    )
+    parser.add_argument(
+        "--funding-lookback-hours",
+        type=int,
+        default=168,
+        help="Lookback window in hours for signed funding_income probe (default: 168 = 7d)",
     )
     return parser
 
@@ -143,7 +214,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             ordered_results[venue] = VenueCheckResult(
                 venue=venue,
                 status="FAIL",
-                reason=f"incomplete API credentials in environment, missing: {', '.join(missing)}",
+                errors=[f"incomplete API credentials in environment, missing: {', '.join(missing)}"],
             )
         else:
             ready_venues.append(venue)
@@ -158,22 +229,63 @@ def main(argv: Optional[list[str]] = None) -> int:
             funding_interval_secs=0,
             timer_interval_ms=None,
         )
-        strat = _ReadOnlyPreFlightStrategy(ready_venues)
+        strat = _ReadOnlyPreFlightStrategy(
+            ready_venues,
+            funding_symbol=args.funding_symbol,
+            funding_lookback_hours=max(1, args.funding_lookback_hours),
+        )
         runner.run(strat)
         ordered_results.update(strat.results)
 
     print("=== Perp Account Pre-Flight Check (Python PyO3 Read-Only) ===")
     passed = skipped = failed = 0
+    total_equity = Decimal("0")
+    total_avail = Decimal("0")
+    queried_balances = 0
+
     for venue in venues:
         res = ordered_results[venue]
-        if res.status == "PASS" and res.balance is not None:
+        if res.status == "SKIP":
+            skipped += 1
+            print(f"[SKIP] {venue:<16} | {res.reason}")
+            continue
+
+        if res.status == "PASS":
             passed += 1
+        else:
+            failed += 1
+
+        lock_str = "locked" if res.write_lock_ok else "BROKEN"
+        mode_str = "one-way" if res.one_way_ok else "NON-COMPLIANT"
+        if res.balance is not None:
             b = res.balance
-            print(
-                f"[PASS] {venue:<16} | mode=one-way | equity={b.total_equity_usdt_str} USDT "
-                f"| wallet={b.wallet_balance_usdt_str} USDT | avail={b.available_usdt_str} USDT "
-                f"| upnl={b.unrealized_pnl_usdt_str} USDT | active_positions={len(res.positions)}"
+            queried_balances += 1
+            total_equity += Decimal(b.total_equity_usdt_str)
+            total_avail += Decimal(b.available_usdt_str)
+            bal_str = (
+                f"equity={b.total_equity_usdt_str} USDT | wallet={b.wallet_balance_usdt_str} USDT "
+                f"| avail={b.available_usdt_str} USDT | upnl={b.unrealized_pnl_usdt_str} USDT"
             )
+        else:
+            bal_str = "balance=ERROR"
+
+        pos_str = f"active_positions={len(res.positions)}" if res.positions is not None else "active_positions=ERROR"
+        if res.funding_records is not None:
+            fund_sum = sum((Decimal(r.income_str) for r in res.funding_records), Decimal("0"))
+            fund_str = (
+                f"funding_bill({res.funding_probe_symbol}, {args.funding_lookback_hours}h)="
+                f"{len(res.funding_records)} recs (sum={fund_sum.normalize()} USDT)"
+            )
+        else:
+            fund_str = f"funding_bill({res.funding_probe_symbol})=ERROR"
+
+        print(
+            f"[{res.status}] {venue:<16} | write_lock={lock_str} | mode={mode_str} "
+            f"| {bal_str} | {pos_str} | {fund_str}"
+        )
+        for err in res.errors:
+            print(f"       !! {err}")
+        if res.positions:
             for pos in res.positions:
                 lev = f"{pos.leverage_str}x" if pos.leverage_str is not None else "-"
                 iso = f"{pos.isolated_margin_usdt_str} USDT" if pos.isolated_margin_usdt_str is not None else "-"
@@ -184,13 +296,12 @@ def main(argv: Optional[list[str]] = None) -> int:
                     f"mark={pos.mark_price_str} upnl={pos.unrealized_pnl_usdt_str} "
                     f"mode={pos.margin_mode} lev={lev} iso_margin={iso} liq={liq} margin_ratio={mr}"
                 )
-        elif res.status == "SKIP":
-            skipped += 1
-            print(f"[SKIP] {venue:<16} | {res.reason}")
-        else:
-            failed += 1
-            print(f"[FAIL] {venue:<16} | {res.reason}")
 
+    if queried_balances > 0:
+        print(
+            f"Total across {queried_balances} queried venue(s): "
+            f"equity={total_equity.normalize()} USDT | available={total_avail.normalize()} USDT"
+        )
     print(f"Summary: {passed} passed, {skipped} skipped, {failed} failed")
     if failed > 0:
         return 1

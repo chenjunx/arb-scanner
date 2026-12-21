@@ -53,16 +53,17 @@ enum EnvReadiness {
 
 #[derive(Debug, Clone)]
 enum VenueCheckOutcome {
-    Passed {
+    Checked {
         venue: Venue,
-        balance: PerpAccountBalance,
-        positions: Vec<PerpPositionDetail>,
+        mode_err: Option<String>,
+        balance: Result<PerpAccountBalance, String>,
+        positions: Result<Vec<PerpPositionDetail>, String>,
     },
     Skipped {
         venue: Venue,
         missing_vars: Vec<&'static str>,
     },
-    Failed {
+    InitFailed {
         venue: Venue,
         reason: String,
     },
@@ -172,7 +173,7 @@ async fn check_single_exchange(exchange: PerpExchange, testnet: bool, proxy: Opt
             return VenueCheckOutcome::Skipped { venue, missing_vars };
         }
         EnvReadiness::PartiallyMissing(missing_vars) => {
-            return VenueCheckOutcome::Failed {
+            return VenueCheckOutcome::InitFailed {
                 venue,
                 reason: format!("incomplete API credentials in environment, missing: {}", missing_vars.join(", ")),
             };
@@ -183,46 +184,38 @@ async fn check_single_exchange(exchange: PerpExchange, testnet: bool, proxy: Opt
     let provider = match build_account_provider(exchange, testnet, proxy) {
         Ok(p) => p,
         Err(err) => {
-            return VenueCheckOutcome::Failed {
+            return VenueCheckOutcome::InitFailed {
                 venue,
                 reason: format!("provider init error: {err:#}"),
             };
         }
     };
 
-    if let Err(err) = provider.verify_one_way_mode().await {
-        return VenueCheckOutcome::Failed {
-            venue,
-            reason: format!("verify_one_way_mode failed: {err:#}"),
-        };
+    let mode_err = provider
+        .verify_one_way_mode()
+        .await
+        .err()
+        .map(|e| format!("verify_one_way_mode: {e:#}"));
+    let balance = provider
+        .perp_account_balance()
+        .await
+        .map_err(|e| format!("perp_account_balance: {e:#}"));
+    let positions = provider
+        .perp_positions()
+        .await
+        .map_err(|e| format!("perp_positions: {e:#}"));
+
+    VenueCheckOutcome::Checked {
+        venue,
+        mode_err,
+        balance,
+        positions,
     }
-
-    let balance = match provider.perp_account_balance().await {
-        Ok(b) => b,
-        Err(err) => {
-            return VenueCheckOutcome::Failed {
-                venue,
-                reason: format!("perp_account_balance failed: {err:#}"),
-            };
-        }
-    };
-
-    let positions = match provider.perp_positions().await {
-        Ok(p) => p,
-        Err(err) => {
-            return VenueCheckOutcome::Failed {
-                venue,
-                reason: format!("perp_positions failed: {err:#}"),
-            };
-        }
-    };
-
-    VenueCheckOutcome::Passed { venue, balance, positions }
 }
 
 fn format_report_and_evaluate(outcomes: &[VenueCheckOutcome], strict: bool) -> (String, anyhow::Result<()>) {
     let mut lines = Vec::new();
-    lines.push("=== Perp Account Pre-Flight Check (Read-Only) ===".to_string());
+    lines.push("=== Perp Account Pre-Flight Check (Rust CLI Read-Only) ===".to_string());
 
     let mut passed = 0usize;
     let mut skipped = 0usize;
@@ -230,50 +223,87 @@ fn format_report_and_evaluate(outcomes: &[VenueCheckOutcome], strict: bool) -> (
 
     for item in outcomes {
         match item {
-            VenueCheckOutcome::Passed { venue, balance, positions } => {
-                passed += 1;
+            VenueCheckOutcome::Checked {
+                venue,
+                mode_err,
+                balance,
+                positions,
+            } => {
+                let mut errs = Vec::new();
+                if let Some(e) = mode_err {
+                    errs.push(e.clone());
+                }
+                if let Err(e) = balance {
+                    errs.push(e.clone());
+                }
+                if let Err(e) = positions {
+                    errs.push(e.clone());
+                }
+
+                let tag = if errs.is_empty() {
+                    passed += 1;
+                    "PASS"
+                } else {
+                    failed += 1;
+                    "FAIL"
+                };
+                let mode_summary = if mode_err.is_none() { "one-way" } else { "NON-COMPLIANT" };
+                let bal_summary = match balance {
+                    Ok(b) => format!(
+                        "equity={} USDT | wallet={} USDT | avail={} USDT | upnl={} USDT",
+                        b.total_equity_usdt.normalize(),
+                        b.wallet_balance_usdt.normalize(),
+                        b.available_usdt.normalize(),
+                        b.unrealized_pnl_usdt.normalize()
+                    ),
+                    Err(_) => "balance=ERROR".to_string(),
+                };
+                let pos_summary = match positions {
+                    Ok(p) => format!("active_positions={}", p.len()),
+                    Err(_) => "active_positions=ERROR".to_string(),
+                };
                 lines.push(format!(
-                    "[PASS] {venue:<16} | mode=one-way | equity={} USDT | wallet={} USDT | avail={} USDT | upnl={} USDT | active_positions={}",
-                    balance.total_equity_usdt.normalize(),
-                    balance.wallet_balance_usdt.normalize(),
-                    balance.available_usdt.normalize(),
-                    balance.unrealized_pnl_usdt.normalize(),
-                    positions.len()
+                    "[{tag}] {venue:<16} | mode={mode_summary} | {bal_summary} | {pos_summary}"
                 ));
-                for pos in positions {
-                    let mode_str = match pos.margin_mode {
-                        MarginMode::Isolated => "isolated",
-                        MarginMode::Cross => "cross",
-                    };
-                    let lev = pos
-                        .leverage
-                        .map(|v| format!("{}x", v.normalize()))
-                        .unwrap_or_else(|| "-".to_string());
-                    let iso = pos
-                        .isolated_margin_usdt
-                        .map(|v| format!("{} USDT", v.normalize()))
-                        .unwrap_or_else(|| "-".to_string());
-                    let liq = pos
-                        .liquidation_price
-                        .map(|v| v.normalize().to_string())
-                        .unwrap_or_else(|| "-".to_string());
-                    let mr = pos
-                        .margin_ratio
-                        .map(|v| v.round_dp(4).normalize().to_string())
-                        .unwrap_or_else(|| "-".to_string());
-                    lines.push(format!(
-                        "       -> {:<14} qty={} entry={} mark={} upnl={} mode={} lev={} iso_margin={} liq={} margin_ratio={}",
-                        pos.symbol,
-                        pos.net_qty.normalize(),
-                        pos.entry_price.normalize(),
-                        pos.mark_price.normalize(),
-                        pos.unrealized_pnl_usdt.normalize(),
-                        mode_str,
-                        lev,
-                        iso,
-                        liq,
-                        mr
-                    ));
+                for err in &errs {
+                    lines.push(format!("       !! {err}"));
+                }
+                if let Ok(pos_list) = positions {
+                    for pos in pos_list {
+                        let mode_str = match pos.margin_mode {
+                            MarginMode::Isolated => "isolated",
+                            MarginMode::Cross => "cross",
+                        };
+                        let lev = pos
+                            .leverage
+                            .map(|v| format!("{}x", v.normalize()))
+                            .unwrap_or_else(|| "-".to_string());
+                        let iso = pos
+                            .isolated_margin_usdt
+                            .map(|v| format!("{} USDT", v.normalize()))
+                            .unwrap_or_else(|| "-".to_string());
+                        let liq = pos
+                            .liquidation_price
+                            .map(|v| v.normalize().to_string())
+                            .unwrap_or_else(|| "-".to_string());
+                        let mr = pos
+                            .margin_ratio
+                            .map(|v| v.round_dp(4).normalize().to_string())
+                            .unwrap_or_else(|| "-".to_string());
+                        lines.push(format!(
+                            "       -> {:<14} qty={} entry={} mark={} upnl={} mode={} lev={} iso_margin={} liq={} margin_ratio={}",
+                            pos.symbol,
+                            pos.net_qty.normalize(),
+                            pos.entry_price.normalize(),
+                            pos.mark_price.normalize(),
+                            pos.unrealized_pnl_usdt.normalize(),
+                            mode_str,
+                            lev,
+                            iso,
+                            liq,
+                            mr
+                        ));
+                    }
                 }
             }
             VenueCheckOutcome::Skipped { venue, missing_vars } => {
@@ -283,7 +313,7 @@ fn format_report_and_evaluate(outcomes: &[VenueCheckOutcome], strict: bool) -> (
                     missing_vars.join(", ")
                 ));
             }
-            VenueCheckOutcome::Failed { venue, reason } => {
+            VenueCheckOutcome::InitFailed { venue, reason } => {
                 failed += 1;
                 lines.push(format!("[FAIL] {venue:<16} | {reason}"));
             }
@@ -364,15 +394,16 @@ mod tests {
     #[test]
     fn format_report_and_evaluate_respects_strict_and_failures() {
         let outcomes = vec![
-            VenueCheckOutcome::Passed {
+            VenueCheckOutcome::Checked {
                 venue: Venue::new("binance_futures"),
-                balance: PerpAccountBalance {
+                mode_err: None,
+                balance: Ok(PerpAccountBalance {
                     wallet_balance_usdt: Decimal::from(1000),
                     unrealized_pnl_usdt: Decimal::from(5),
                     total_equity_usdt: Decimal::from(1005),
                     available_usdt: Decimal::from(500),
-                },
-                positions: vec![PerpPositionDetail {
+                }),
+                positions: Ok(vec![PerpPositionDetail {
                     symbol: Symbol::new("BTC", "USDT"),
                     net_qty: Decimal::new(1, 2),
                     entry_price: Decimal::from(50000),
@@ -383,7 +414,7 @@ mod tests {
                     isolated_margin_usdt: Some(Decimal::from(500)),
                     liquidation_price: None,
                     margin_ratio: Some(Decimal::new(5, 3)),
-                }],
+                }]),
             },
             VenueCheckOutcome::Skipped {
                 venue: Venue::new("gate_futures"),
@@ -401,11 +432,20 @@ mod tests {
         assert!(strict_res.is_err());
 
         let mut with_fail = outcomes;
-        with_fail.push(VenueCheckOutcome::Failed {
+        with_fail.push(VenueCheckOutcome::Checked {
             venue: Venue::new("okx_futures"),
-            reason: "verify_one_way_mode failed: posMode is long_short_mode".to_string(),
+            mode_err: Some("verify_one_way_mode: posMode is long_short_mode".to_string()),
+            balance: Ok(PerpAccountBalance {
+                wallet_balance_usdt: Decimal::from(200),
+                unrealized_pnl_usdt: Decimal::ZERO,
+                total_equity_usdt: Decimal::from(200),
+                available_usdt: Decimal::from(200),
+            }),
+            positions: Ok(Vec::new()),
         });
-        let (_, fail_res) = format_report_and_evaluate(&with_fail, false);
+        let (fail_report, fail_res) = format_report_and_evaluate(&with_fail, false);
         assert!(fail_res.is_err());
+        assert!(fail_report.contains("[FAIL] okx_futures"));
+        assert!(fail_report.contains("equity=200 USDT"));
     }
 }
