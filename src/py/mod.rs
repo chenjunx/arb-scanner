@@ -34,8 +34,8 @@ use self::adapter::StrategyContext;
 use self::redis_store::PyStrategyRedisStore;
 use self::runner::{EngineRunner, MockRunner, MockVenueConfig, VenueConfig};
 use self::types::{
-    PyFundingRate, PyKline, PyOrder, PyOrderBook, PyOrderEvent, PyPerpContractSpec, PyPerpMarketSnapshot,
-    PyPredictedFundingRate, PyQuote, PyTradingFee,
+    PyFundingIncome, PyFundingRate, PyKline, PyOrder, PyOrderBook, PyOrderEvent, PyPerpAccountBalance,
+    PyPerpContractSpec, PyPerpMarketSnapshot, PyPerpPosition, PyPredictedFundingRate, PyQuote, PyTradingFee,
 };
 
 static INIT_ONCE: Once = Once::new();
@@ -217,6 +217,9 @@ fn arb_scanner(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyTradingFee>()?;
     m.add_class::<PyFundingRate>()?;
     m.add_class::<PyPredictedFundingRate>()?;
+    m.add_class::<PyPerpAccountBalance>()?;
+    m.add_class::<PyPerpPosition>()?;
+    m.add_class::<PyFundingIncome>()?;
 
     m.add_class::<StrategyContext>()?;
     m.add_class::<VenueConfig>()?;

@@ -18,6 +18,7 @@ use pyo3::prelude::*;
 use rust_decimal::Decimal;
 use tokio::sync::OnceCell;
 
+use crate::accounting::{FundingFeeProvider, PerpAccountProvider};
 use crate::exchange_info::{ExchangeInfoProvider, FundingRateProvider, PerpMarketProvider, PrecisionCache};
 use crate::market_data::KlineProvider;
 use crate::market_data::link_health::LinkHealthMonitor;
@@ -32,8 +33,8 @@ use crate::topic::{Topic, TopicBus};
 use crate::types::{Quote, Symbol, Venue};
 
 use super::types::{
-    PyFundingRate, PyKline, PyOrder, PyOrderBook, PyOrderEvent, PyPerpContractSpec, PyPerpMarketSnapshot,
-    PyPredictedFundingRate, PyQuote, PyTradingFee,
+    PyFundingIncome, PyFundingRate, PyKline, PyOrder, PyOrderBook, PyOrderEvent, PyPerpAccountBalance,
+    PyPerpContractSpec, PyPerpMarketSnapshot, PyPerpPosition, PyPredictedFundingRate, PyQuote, PyTradingFee,
 };
 use super::{
     anyhow_to_pyerr, normalize_venue, parse_decimal_py, parse_kline_interval, parse_order_side, parse_precision_kind,
@@ -48,6 +49,8 @@ pub struct VenueServices {
     pub perp_market: Option<Arc<dyn PerpMarketProvider>>,
     pub klines: Option<Arc<dyn KlineProvider>>,
     pub orders: Option<Arc<dyn OrderProvider>>,
+    pub perp_account: Option<Arc<dyn PerpAccountProvider>>,
+    pub funding_fees: Option<Arc<dyn FundingFeeProvider>>,
     /// 按需懒加载一次的永续合约下单精度缓存（避免不需要精度的策略在启动时多发一轮请求）。
     precision_cache: Arc<OnceCell<Arc<PrecisionCache>>>,
 }
@@ -66,8 +69,20 @@ impl VenueServices {
             perp_market,
             klines,
             orders,
+            perp_account: None,
+            funding_fees: None,
             precision_cache: Arc::new(OnceCell::new()),
         }
+    }
+
+    pub fn with_account_and_funding(
+        mut self,
+        perp_account: Option<Arc<dyn PerpAccountProvider>>,
+        funding_fees: Option<Arc<dyn FundingFeeProvider>>,
+    ) -> Self {
+        self.perp_account = perp_account;
+        self.funding_fees = funding_fees;
+        self
     }
 
     pub fn with_preloaded_precision(self, cache: Arc<PrecisionCache>) -> Self {
@@ -933,6 +948,104 @@ impl StrategyContext {
             .ok_or_else(|| PyRuntimeError::new_err(format!("no perp market provider configured for '{v}'")))?;
         let book = self.run_async(py, async move { provider.fetch_perp_order_book(&s, limit).await })?;
         Ok(PyOrderBook::from(book))
+    }
+
+    // ==================== 4.5 永续合约账户余额、逐仓保证金与真实资金费账单 ====================
+
+    /// 查询该永续合约交易所的 USDT 账户余额与总净值快照（需配置对应交易所 API Key）。
+    fn perp_account_balance(&self, py: Python<'_>, venue: &str) -> PyResult<PyPerpAccountBalance> {
+        let v = normalize_venue(venue);
+        let acct = self.venue_services(&v)?.perp_account.clone().ok_or_else(|| {
+            PyRuntimeError::new_err(format!(
+                "no authenticated PerpAccountProvider available for '{v}' (check exchange API key environment variables)"
+            ))
+        })?;
+        let bal = self.run_async(py, async move { acct.perp_account_balance().await })?;
+        Ok(PyPerpAccountBalance::from(bal))
+    }
+
+    /// 批量查询该永续合约交易所当前全部非零活跃持仓及逐仓保证金/强平风险详情。
+    fn perp_positions(&self, py: Python<'_>, venue: &str) -> PyResult<Vec<PyPerpPosition>> {
+        let v = normalize_venue(venue);
+        let acct = self.venue_services(&v)?.perp_account.clone().ok_or_else(|| {
+            PyRuntimeError::new_err(format!(
+                "no authenticated PerpAccountProvider available for '{v}' (check exchange API key environment variables)"
+            ))
+        })?;
+        let list = self.run_async(py, async move { acct.perp_positions().await })?;
+        Ok(list.into_iter().map(PyPerpPosition::from).collect())
+    }
+
+    /// 只读核验该永续合约交易所账户是否处于单向持仓模式且未开启违规联合保证金（不合规则抛 `RuntimeError`）。
+    fn verify_one_way_mode(&self, py: Python<'_>, venue: &str) -> PyResult<()> {
+        let v = normalize_venue(venue);
+        let acct = self.venue_services(&v)?.perp_account.clone().ok_or_else(|| {
+            PyRuntimeError::new_err(format!(
+                "no authenticated PerpAccountProvider available for '{v}' (check exchange API key environment variables)"
+            ))
+        })?;
+        self.run_async(py, async move { acct.verify_one_way_mode().await })
+    }
+
+    /// 开仓前准备单个合约：切换为逐仓模式（`Isolated`）并设定表观杠杆倍数（默认 `2x`）。
+    /// 安全锁：在 `EngineRunner(live=False)` 模拟盘模式下拒绝向真实交易所发起写操作。
+    #[pyo3(signature = (venue, symbol, leverage = 2))]
+    fn prepare_isolated_symbol(&self, py: Python<'_>, venue: &str, symbol: &str, leverage: u32) -> PyResult<()> {
+        if !self.adapter.live {
+            return Err(PyRuntimeError::new_err(
+                "prepare_isolated_symbol is disabled when EngineRunner(live=False)",
+            ));
+        }
+        let (v, s) = self.resolve_target(venue, symbol)?;
+        let acct = self.venue_services(&v)?.perp_account.clone().ok_or_else(|| {
+            PyRuntimeError::new_err(format!(
+                "no authenticated PerpAccountProvider available for '{v}' (check exchange API key environment variables)"
+            ))
+        })?;
+        self.run_async(py, async move { acct.prepare_isolated_symbol(&s, leverage).await })
+    }
+
+    /// 调节活跃逐仓仓位的保证金（USDT）：正数追加保证金，负数减少保证金。
+    /// 安全锁：在 `EngineRunner(live=False)` 模拟盘模式下拒绝向真实交易所发起写操作。
+    fn adjust_isolated_margin(
+        &self,
+        py: Python<'_>,
+        venue: &str,
+        symbol: &str,
+        amount_usdt: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        if !self.adapter.live {
+            return Err(PyRuntimeError::new_err(
+                "adjust_isolated_margin is disabled when EngineRunner(live=False)",
+            ));
+        }
+        let (v, s) = self.resolve_target(venue, symbol)?;
+        let amt = parse_decimal_py(amount_usdt, "amount_usdt")?;
+        let acct = self.venue_services(&v)?.perp_account.clone().ok_or_else(|| {
+            PyRuntimeError::new_err(format!(
+                "no authenticated PerpAccountProvider available for '{v}' (check exchange API key environment variables)"
+            ))
+        })?;
+        self.run_async(py, async move { acct.adjust_isolated_margin(&s, amt).await })
+    }
+
+    /// 拉取交易所签名账单中该合约自 `start_ms`（含）起的真实已结算资金费流水（按 `tran_id` 升序）。
+    #[pyo3(signature = (venue, symbol, start_ms = None))]
+    fn funding_income(
+        &self,
+        py: Python<'_>,
+        venue: &str,
+        symbol: &str,
+        start_ms: Option<u64>,
+    ) -> PyResult<Vec<PyFundingIncome>> {
+        let (v, s) = self.resolve_target(venue, symbol)?;
+        let provider = self.venue_services(&v)?.funding_fees.clone().ok_or_else(|| {
+            PyRuntimeError::new_err(format!(
+                "no authenticated FundingFeeProvider available for '{v}' (check exchange API key environment variables)"
+            ))
+        })?;
+        let records = self.run_async(py, async move { provider.funding_income(&s, start_ms).await })?;
+        Ok(records.into_iter().map(PyFundingIncome::from).collect())
     }
 
     // ==================== 5. 本地离线测试注入（仅 MockRunner 开启） ====================

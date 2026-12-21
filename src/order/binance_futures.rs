@@ -14,7 +14,7 @@ use serde::Deserialize;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
-use crate::accounting::provider::FundingIncomeRecord;
+use crate::accounting::provider::{FundingIncomeRecord, PerpAccountBalance, PerpPositionDetail};
 use crate::market_data::now_ms;
 use crate::net::connect_tcp;
 use crate::order_manager::stream::{ExchangeOrderUpdate, OrderStreamSource};
@@ -22,7 +22,10 @@ use crate::order_manager::OrderManager;
 use crate::types::{Symbol, Venue};
 
 use super::{OrderOutcomeUnknown, OrderProvider};
-use super::types::{LimitIocOrderRequest, LimitOrderRequest, MarketOrderRequest, OrderAmount, OrderResult, OrderSide, OrderStatus};
+use super::types::{
+    LimitIocOrderRequest, LimitOrderRequest, MarginMode, MarketOrderRequest, OrderAmount, OrderResult, OrderSide,
+    OrderStatus,
+};
 
 const MAINNET_HOST: &str = "https://fapi.binance.com";
 const TESTNET_HOST: &str = "https://testnet.binancefuture.com";
@@ -118,6 +121,61 @@ impl BinanceFuturesOrderProvider {
         }
         let text = self.signed_request(reqwest::Method::GET, "/fapi/v1/income", params).await?;
         parse_funding_income(&text, symbol)
+    }
+
+    /// `GET /fapi/v3/account`：读取 USDT 资产余额与总净值快照。
+    pub(crate) async fn account_balance(&self) -> anyhow::Result<PerpAccountBalance> {
+        let text = self.signed_request(reqwest::Method::GET, "/fapi/v3/account", Vec::new()).await?;
+        parse_account_balance(&text)
+    }
+
+    /// `GET /fapi/v3/positionRisk`：批量读取当前所有非零 USDT 永续持仓与逐仓风险详情。
+    pub(crate) async fn position_details(&self) -> anyhow::Result<Vec<PerpPositionDetail>> {
+        let text = self.signed_request(reqwest::Method::GET, "/fapi/v3/positionRisk", Vec::new()).await?;
+        parse_position_details(&text)
+    }
+
+    /// 只读核验：单向持仓（`dualSidePosition == false`）且单币种保证金（`multiAssetsMargin == false`）。
+    pub(crate) async fn verify_one_way_account_mode(&self) -> anyhow::Result<()> {
+        let dual_text = self.signed_request(reqwest::Method::GET, "/fapi/v1/positionSide/dual", Vec::new()).await?;
+        ensure_one_way_mode(&dual_text)?;
+        let acct_text = self.signed_request(reqwest::Method::GET, "/fapi/v3/account", Vec::new()).await?;
+        ensure_single_asset_margin(&acct_text)
+    }
+
+    /// 单合约设逐仓（`-4046 No need to change margin type` 视为幂等成功）并设表观杠杆。
+    pub(crate) async fn prepare_isolated_symbol(&self, symbol: &Symbol, leverage: u32) -> anyhow::Result<()> {
+        if leverage == 0 {
+            anyhow::bail!("binance futures leverage must be >= 1, got 0");
+        }
+        let margin_params = vec![
+            ("symbol".to_string(), binance_symbol(symbol)),
+            ("marginType".to_string(), "ISOLATED".to_string()),
+        ];
+        let margin_text = self.signed_request(reqwest::Method::POST, "/fapi/v1/marginType", margin_params).await?;
+        parse_status_ack(&margin_text, &[-4046], "marginType")?;
+
+        let lev_params = vec![
+            ("symbol".to_string(), binance_symbol(symbol)),
+            ("leverage".to_string(), leverage.to_string()),
+        ];
+        let lev_text = self.signed_request(reqwest::Method::POST, "/fapi/v1/leverage", lev_params).await?;
+        parse_leverage_ack(&lev_text)
+    }
+
+    /// `POST /fapi/v1/positionMargin`：调节活跃逐仓保证金（正数 `type=1` 追加，负数 `type=2` 减少）。
+    pub(crate) async fn adjust_isolated_margin(&self, symbol: &Symbol, amount_usdt: Decimal) -> anyhow::Result<()> {
+        if amount_usdt.is_zero() {
+            anyhow::bail!("binance futures isolated margin adjustment amount must be non-zero");
+        }
+        let op_type = if amount_usdt > Decimal::ZERO { "1" } else { "2" };
+        let params = vec![
+            ("symbol".to_string(), binance_symbol(symbol)),
+            ("amount".to_string(), amount_usdt.abs().normalize().to_string()),
+            ("type".to_string(), op_type.to_string()),
+        ];
+        let text = self.signed_request(reqwest::Method::POST, "/fapi/v1/positionMargin", params).await?;
+        parse_status_ack(&text, &[], "positionMargin")
     }
 }
 
@@ -766,6 +824,181 @@ fn parse_position_risk(text: &str) -> anyhow::Result<Decimal> {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AccountAssetV3 {
+    asset: String,
+    wallet_balance: Decimal,
+    unrealized_profit: Decimal,
+    margin_balance: Decimal,
+    available_balance: Decimal,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AccountV3Response {
+    #[serde(default)]
+    multi_assets_margin: Option<bool>,
+    #[serde(default)]
+    total_wallet_balance: Option<Decimal>,
+    #[serde(default)]
+    total_unrealized_profit: Option<Decimal>,
+    #[serde(default)]
+    total_margin_balance: Option<Decimal>,
+    #[serde(default)]
+    available_balance: Option<Decimal>,
+    #[serde(default)]
+    assets: Vec<AccountAssetV3>,
+}
+
+fn ensure_single_asset_margin(text: &str) -> anyhow::Result<()> {
+    if let Ok(err) = serde_json::from_str::<ErrorResponse>(text)
+        && err.code != 200
+    {
+        anyhow::bail!("binance futures error {}: {}", err.code, err.msg);
+    }
+    let acct: AccountV3Response = serde_json::from_str(text)
+        .with_context(|| format!("failed to parse binance futures account v3 response, raw body: {text}"))?;
+    if acct.multi_assets_margin == Some(true) {
+        anyhow::bail!("binance futures 账户开启了联合保证金模式(multiAssetsMargin=true)，需要先在交易所关闭为单币种 USDT 保证金");
+    }
+    Ok(())
+}
+
+fn parse_account_balance(text: &str) -> anyhow::Result<PerpAccountBalance> {
+    if let Ok(err) = serde_json::from_str::<ErrorResponse>(text)
+        && err.code != 200
+    {
+        anyhow::bail!("binance futures error {}: {}", err.code, err.msg);
+    }
+    let acct: AccountV3Response = serde_json::from_str(text)
+        .with_context(|| format!("failed to parse binance futures account v3 response, raw body: {text}"))?;
+    if let Some(usdt) = acct.assets.into_iter().find(|a| a.asset.eq_ignore_ascii_case("USDT")) {
+        return Ok(PerpAccountBalance {
+            wallet_balance_usdt: usdt.wallet_balance,
+            unrealized_pnl_usdt: usdt.unrealized_profit,
+            total_equity_usdt: usdt.margin_balance,
+            available_usdt: usdt.available_balance,
+        });
+    }
+    let wallet = acct.total_wallet_balance.unwrap_or(Decimal::ZERO);
+    let upnl = acct.total_unrealized_profit.unwrap_or(Decimal::ZERO);
+    let equity = acct.total_margin_balance.unwrap_or(wallet + upnl);
+    let avail = acct.available_balance.unwrap_or(Decimal::ZERO);
+    Ok(PerpAccountBalance {
+        wallet_balance_usdt: wallet,
+        unrealized_pnl_usdt: upnl,
+        total_equity_usdt: equity,
+        available_usdt: avail,
+    })
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PositionRiskDetailEntry {
+    symbol: String,
+    position_amt: Decimal,
+    #[serde(default)]
+    entry_price: Decimal,
+    #[serde(default)]
+    mark_price: Decimal,
+    #[serde(default)]
+    un_realized_profit: Decimal,
+    #[serde(default)]
+    liquidation_price: Decimal,
+    #[serde(default)]
+    leverage: Option<Decimal>,
+    #[serde(default)]
+    margin_type: String,
+    /// 逐仓投入本金（不含未实现盈亏）；注意不能取含浮盈亏的 `isolatedMargin`。
+    #[serde(default)]
+    isolated_wallet: Decimal,
+    #[serde(default)]
+    maint_margin: Option<Decimal>,
+    #[serde(default)]
+    margin_balance: Option<Decimal>,
+}
+
+fn parse_position_details(text: &str) -> anyhow::Result<Vec<PerpPositionDetail>> {
+    if let Ok(err) = serde_json::from_str::<ErrorResponse>(text)
+        && err.code != 200
+    {
+        anyhow::bail!("binance futures error {}: {}", err.code, err.msg);
+    }
+    let entries: Vec<PositionRiskDetailEntry> = serde_json::from_str(text)
+        .with_context(|| format!("failed to parse binance futures positionRisk v3 response, raw body: {text}"))?;
+    let mut out = Vec::new();
+    for e in entries {
+        if e.position_amt.is_zero() {
+            continue;
+        }
+        let Some(base) = e.symbol.strip_suffix("USDT").filter(|b| !b.is_empty()) else {
+            warn!("binance futures positionRisk: skipping non-USDT active position {}", e.symbol);
+            continue;
+        };
+        let margin_mode = if e.margin_type.eq_ignore_ascii_case("isolated") {
+            MarginMode::Isolated
+        } else {
+            MarginMode::Cross
+        };
+        let margin_ratio = match (e.maint_margin, e.margin_balance) {
+            (Some(mm), Some(mb)) => {
+                if mm <= Decimal::ZERO {
+                    Some(Decimal::ZERO)
+                } else if mb > Decimal::ZERO {
+                    Some((mm / mb).round_dp(8))
+                } else {
+                    Some(Decimal::ONE)
+                }
+            }
+            _ => None,
+        };
+        out.push(PerpPositionDetail {
+            symbol: Symbol::new(base, "USDT"),
+            net_qty: e.position_amt.normalize(),
+            entry_price: e.entry_price.normalize(),
+            mark_price: e.mark_price.normalize(),
+            unrealized_pnl_usdt: e.un_realized_profit.normalize(),
+            margin_mode,
+            leverage: e.leverage.filter(|v| *v > Decimal::ZERO).map(|v| v.normalize()),
+            isolated_margin_usdt: (margin_mode == MarginMode::Isolated).then(|| e.isolated_wallet.normalize()),
+            liquidation_price: (e.liquidation_price > Decimal::ZERO).then(|| e.liquidation_price.normalize()),
+            margin_ratio,
+        });
+    }
+    Ok(out)
+}
+
+/// 解析形如 `{"code": 200, "msg": "..."}` 的写操作回执（允许指定幂等错误码如 `-4046` 视为成功）。
+fn parse_status_ack(text: &str, allow_codes: &[i64], label: &str) -> anyhow::Result<()> {
+    let resp: ErrorResponse = serde_json::from_str(text)
+        .with_context(|| format!("failed to parse binance futures {label} response, raw body: {text}"))?;
+    if resp.code == 200 || allow_codes.contains(&resp.code) {
+        Ok(())
+    } else {
+        anyhow::bail!("binance futures error {}: {}", resp.code, resp.msg)
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct LeverageAck {
+    leverage: u32,
+}
+
+fn parse_leverage_ack(text: &str) -> anyhow::Result<()> {
+    if let Ok(err) = serde_json::from_str::<ErrorResponse>(text)
+        && err.code != 200
+    {
+        anyhow::bail!("binance futures error {}: {}", err.code, err.msg);
+    }
+    let ack: LeverageAck = serde_json::from_str(text)
+        .with_context(|| format!("failed to parse binance futures leverage response, raw body: {text}"))?;
+    if ack.leverage == 0 {
+        anyhow::bail!("binance futures leverage response returned invalid leverage 0");
+    }
+    Ok(())
+}
+
+#[derive(Debug, Deserialize)]
 struct TickerPriceResponse {
     price: Decimal,
 }
@@ -1291,5 +1524,94 @@ mod tests {
         let symbol = Symbol::new("BTC", "USDT");
         let err = parse_funding_income(text, &symbol).unwrap_err();
         assert!(err.to_string().contains("-1121"));
+    }
+
+    #[test]
+    fn parses_account_v3_balance_and_checks_single_asset_margin() {
+        let ok = r#"{
+            "multiAssetsMargin": false,
+            "totalWalletBalance": "1050.0",
+            "totalUnrealizedProfit": "-12.5",
+            "totalMarginBalance": "1037.5",
+            "availableBalance": "820.0",
+            "assets": [
+                {
+                    "asset": "BTC",
+                    "walletBalance": "0",
+                    "unrealizedProfit": "0",
+                    "marginBalance": "0",
+                    "availableBalance": "0"
+                },
+                {
+                    "asset": "USDT",
+                    "walletBalance": "1000.25",
+                    "unrealizedProfit": "-10.25",
+                    "marginBalance": "990.00",
+                    "availableBalance": "790.00"
+                }
+            ]
+        }"#;
+        ensure_single_asset_margin(ok).unwrap();
+        let bal = parse_account_balance(ok).unwrap();
+        assert_eq!(bal.wallet_balance_usdt, "1000.25".parse().unwrap());
+        assert_eq!(bal.unrealized_pnl_usdt, "-10.25".parse().unwrap());
+        assert_eq!(bal.total_equity_usdt, "990.00".parse().unwrap());
+        assert_eq!(bal.available_usdt, "790.00".parse().unwrap());
+
+        let multi = r#"{"multiAssetsMargin": true, "assets": []}"#;
+        assert!(ensure_single_asset_margin(multi).unwrap_err().to_string().contains("multiAssetsMargin"));
+    }
+
+    #[test]
+    fn parses_position_details_using_isolated_wallet_not_isolated_margin() {
+        let raw = r#"[
+            {
+                "symbol": "1000PEPEUSDT",
+                "positionAmt": "-1000",
+                "entryPrice": "0.0100",
+                "markPrice": "0.0120",
+                "unRealizedProfit": "-2.0",
+                "liquidationPrice": "0.0195",
+                "isolatedMargin": "8.0",
+                "isolatedWallet": "10.0",
+                "leverage": "2",
+                "marginType": "isolated",
+                "maintMargin": "0.4",
+                "marginBalance": "8.0"
+            },
+            {
+                "symbol": "BTCUSDT",
+                "positionAmt": "0",
+                "entryPrice": "0",
+                "markPrice": "65000",
+                "unRealizedProfit": "0",
+                "liquidationPrice": "0",
+                "isolatedMargin": "0",
+                "isolatedWallet": "0",
+                "leverage": "20",
+                "marginType": "cross"
+            }
+        ]"#;
+        let list = parse_position_details(raw).unwrap();
+        assert_eq!(list.len(), 1);
+        let p = &list[0];
+        assert_eq!(p.symbol, Symbol::new("1000PEPE", "USDT"));
+        assert_eq!(p.net_qty, Decimal::from(-1000));
+        assert_eq!(p.margin_mode, MarginMode::Isolated);
+        assert_eq!(p.leverage, Some(Decimal::TWO));
+        // 关键防坑断言：必须取不含浮亏的 isolatedWallet=10.0，绝不能取已扣减浮亏的 isolatedMargin=8.0
+        assert_eq!(p.isolated_margin_usdt, Some(Decimal::from(10)));
+        assert_eq!(p.liquidation_price, Some("0.0195".parse().unwrap()));
+        assert_eq!(p.margin_ratio, Some("0.05".parse().unwrap())); // 0.4 / 8.0 = 0.05
+    }
+
+    #[test]
+    fn status_ack_accepts_200_and_idempotent_minus_4046() {
+        parse_status_ack(r#"{"code":200,"msg":"success"}"#, &[-4046], "marginType").unwrap();
+        parse_status_ack(r#"{"code":-4046,"msg":"No need to change margin type."}"#, &[-4046], "marginType").unwrap();
+        assert!(parse_status_ack(r#"{"code":-4048,"msg":"Cannot change margin type with open positions"}"#, &[-4046], "marginType").is_err());
+        parse_status_ack(r#"{"amount":50.0,"code":200,"msg":"Successfully modify position margin.","type":1}"#, &[], "positionMargin").unwrap();
+        parse_leverage_ack(r#"{"leverage":2,"maxNotionalValue":"1000000","symbol":"BTCUSDT"}"#).unwrap();
+        assert!(parse_leverage_ack(r#"{"code":-4028,"msg":"Leverage 2 is not valid"}"#).is_err());
     }
 }

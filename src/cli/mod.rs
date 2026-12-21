@@ -5,6 +5,7 @@
 
 pub mod accounting;
 pub mod args;
+pub mod check_perp_accounts;
 pub mod close;
 pub mod cross_funding;
 pub mod cross_funding_kstar;
@@ -82,6 +83,9 @@ pub enum Command {
     /// 临时：对一家交易所下 post-only 限价单并打印返回/查单/撤单结果
     #[command(name = "probe-post-only")]
     ProbePostOnly(probe_post_only::ProbePostOnlyArgs),
+    /// 只读核验四家永续合约账户：单向持仓/联合保证金模式、USDT 净值余额与当前活跃逐仓持仓
+    #[command(name = "check-perp-accounts")]
+    CheckPerpAccounts(check_perp_accounts::CheckPerpAccountsArgs),
 }
 
 /// 解析命令行并执行。参数非法时 clap 会自己打印用法并退出进程。
@@ -105,6 +109,7 @@ pub async fn dispatch(cli: Cli) -> anyhow::Result<()> {
         Some(Command::CrossFundingKStar(args)) => cross_funding_kstar::run(args).await,
         Some(Command::CrossFundingReview(args)) => cross_funding_review::run(args),
         Some(Command::ProbePostOnly(args)) => probe_post_only::run(args).await,
+        Some(Command::CheckPerpAccounts(args)) => check_perp_accounts::run(args).await,
         None => engine_command::run(cli.config.as_deref().unwrap_or(DEFAULT_CONFIG_PATH)).await,
     }
 }
@@ -149,6 +154,16 @@ mod tests {
         ])
         .unwrap();
         assert!(matches!(cli.command, Some(Command::SetPosition(_))));
+
+        let cli = Cli::try_parse_from([
+            "arb-scanner",
+            "check-perp-accounts",
+            "--venues",
+            "binance,okx",
+            "--strict",
+        ])
+        .unwrap();
+        assert!(matches!(cli.command, Some(Command::CheckPerpAccounts(_))));
     }
 
     /// `--live` 关掉 dry run，不传就是 dry run；两个一起传视为写法有歧义，直接报错。

@@ -12,7 +12,7 @@ use serde::Deserialize;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
-use crate::accounting::FundingIncomeRecord;
+use crate::accounting::{FundingIncomeRecord, PerpAccountBalance, PerpPositionDetail};
 use crate::market_data::now_ms;
 use crate::net::connect_tcp;
 use crate::order_manager::OrderManager;
@@ -22,7 +22,8 @@ use crate::types::{Symbol, Venue};
 use super::OrderProvider;
 use super::contract_size::ContractSizeCache;
 use super::types::{
-    LimitIocOrderRequest, LimitOrderRequest, MarketOrderRequest, OrderAmount, OrderResult, OrderSide, OrderStatus,
+    LimitIocOrderRequest, LimitOrderRequest, MarginMode, MarketOrderRequest, OrderAmount, OrderResult, OrderSide,
+    OrderStatus,
 };
 
 const HOST: &str = "https://api.gateio.ws";
@@ -112,6 +113,74 @@ impl GateFuturesOrderProvider {
         let query = format!("contract={}&order={exchange_order_id}", gate_contract(symbol));
         let text = self.signed_request(reqwest::Method::GET, "/futures/usdt/my_trades", &query, None).await?;
         parse_my_trades_fee(&text, exchange_order_id)
+    }
+
+    /// `GET /futures/usdt/accounts`：读取 USDT 合约账户余额与总净值快照。
+    pub(crate) async fn account_balance(&self) -> anyhow::Result<PerpAccountBalance> {
+        let text = self.signed_request(reqwest::Method::GET, "/futures/usdt/accounts", "", None).await?;
+        parse_account_balance(&text)
+    }
+
+    /// `GET /futures/usdt/positions?holding=true`：批量读取当前活跃持仓详情并把张数换算为币数。
+    pub(crate) async fn position_details(&self) -> anyhow::Result<Vec<PerpPositionDetail>> {
+        let text = self
+            .signed_request(reqwest::Method::GET, "/futures/usdt/positions", "holding=true", None)
+            .await?;
+        let raw_list = parse_position_details_raw(&text)?;
+        let mut out = Vec::with_capacity(raw_list.len());
+        for (mut item, contracts) in raw_list {
+            item.net_qty = self.contract_sizes.from_contracts(&item.symbol, contracts).await?;
+            out.push(item);
+        }
+        Ok(out)
+    }
+
+    /// `GET /futures/usdt/accounts`：只读核验单向持仓模式（`in_dual_mode == false`）。
+    pub(crate) async fn verify_one_way_account_mode(&self) -> anyhow::Result<()> {
+        let text = self.signed_request(reqwest::Method::GET, "/futures/usdt/accounts", "", None).await?;
+        ensure_single_position_mode(&text)
+    }
+
+    /// 单合约设逐仓 + 表观杠杆：先尝试 `POST /futures/usdt/positions/cross_mode` 切 `ISOLATED`（兼容新版统一/演进账户），
+    /// 再执行 `POST /futures/usdt/positions/{contract}/leverage?leverage={leverage}`（经典账户直接凭 `leverage > 0` 切逐仓），
+    /// 并校验返回持仓对象的最终保证金模式确实为 `Isolated`。
+    pub(crate) async fn prepare_isolated_symbol(&self, symbol: &Symbol, leverage: u32) -> anyhow::Result<()> {
+        if leverage == 0 {
+            anyhow::bail!("gate futures leverage must be >= 1, got 0");
+        }
+        let contract = gate_contract(symbol);
+        let cross_body = serde_json::json!({
+            "contract": contract,
+            "mode": "ISOLATED",
+        });
+        let cross_text = self
+            .signed_request(reqwest::Method::POST, "/futures/usdt/positions/cross_mode", "", Some(cross_body))
+            .await?;
+        if let Ok(err) = serde_json::from_str::<GateErrorResponse>(&cross_text) {
+            debug!(
+                "gate futures cross_mode(ISOLATED) for {contract} returned {}: {} (continuing with leverage endpoint)",
+                err.label, err.message
+            );
+        }
+
+        let lev_path = format!("/futures/usdt/positions/{contract}/leverage");
+        let lev_query = format!("leverage={leverage}");
+        let lev_text = self.signed_request(reqwest::Method::POST, &lev_path, &lev_query, None).await?;
+        verify_isolated_leverage_response(&lev_text, symbol)
+    }
+
+    /// `POST /futures/usdt/positions/{contract}/margin?change={amount_usdt}`：追补/减少逐仓保证金。
+    pub(crate) async fn adjust_isolated_margin(&self, symbol: &Symbol, amount_usdt: Decimal) -> anyhow::Result<()> {
+        if amount_usdt.is_zero() {
+            anyhow::bail!("gate futures isolated margin adjustment amount must be non-zero");
+        }
+        let path = format!("/futures/usdt/positions/{}/margin", gate_contract(symbol));
+        let query = format!("change={}", amount_usdt.normalize());
+        let text = self.signed_request(reqwest::Method::POST, &path, &query, None).await?;
+        if let Ok(err) = serde_json::from_str::<GateErrorResponse>(&text) {
+            anyhow::bail!("gate futures error {}: {}", err.label, err.message);
+        }
+        Ok(())
     }
 }
 
@@ -563,6 +632,170 @@ fn parse_funding_history(
 #[derive(Debug, Deserialize)]
 struct AccountResponse {
     user: serde_json::Value,
+    #[serde(default)]
+    total: Decimal,
+    #[serde(default)]
+    available: Decimal,
+    #[serde(default)]
+    unrealised_pnl: Decimal,
+    #[serde(default)]
+    in_dual_mode: bool,
+}
+
+fn ensure_single_position_mode(text: &str) -> anyhow::Result<()> {
+    if let Ok(err) = serde_json::from_str::<GateErrorResponse>(text) {
+        anyhow::bail!("gate futures error {}: {}", err.label, err.message);
+    }
+    let acct: AccountResponse = serde_json::from_str(text)
+        .with_context(|| format!("failed to parse gate futures account response, raw body: {text}"))?;
+    if acct.in_dual_mode {
+        anyhow::bail!("gate futures 账户是双向持仓模式(in_dual_mode=true)，需要先在交易所改成单向持仓");
+    }
+    Ok(())
+}
+
+fn parse_account_balance(text: &str) -> anyhow::Result<PerpAccountBalance> {
+    if let Ok(err) = serde_json::from_str::<GateErrorResponse>(text) {
+        anyhow::bail!("gate futures error {}: {}", err.label, err.message);
+    }
+    let acct: AccountResponse = serde_json::from_str(text)
+        .with_context(|| format!("failed to parse gate futures account response, raw body: {text}"))?;
+    let wallet = acct.total;
+    let upnl = acct.unrealised_pnl;
+    Ok(PerpAccountBalance {
+        wallet_balance_usdt: wallet.normalize(),
+        unrealized_pnl_usdt: upnl.normalize(),
+        total_equity_usdt: (wallet + upnl).normalize(),
+        available_usdt: acct.available.normalize(),
+    })
+}
+
+#[derive(Debug, Deserialize)]
+struct GatePositionDetailEntry {
+    #[serde(default)]
+    contract: String,
+    #[serde(default)]
+    size: Decimal,
+    #[serde(default)]
+    leverage: Option<Decimal>,
+    #[serde(default)]
+    cross_leverage_limit: Option<Decimal>,
+    #[serde(default)]
+    pos_margin_mode: Option<String>,
+    #[serde(default)]
+    entry_price: Decimal,
+    #[serde(default)]
+    mark_price: Decimal,
+    #[serde(default)]
+    liq_price: Option<Decimal>,
+    #[serde(default)]
+    margin: Decimal,
+    #[serde(default)]
+    unrealised_pnl: Decimal,
+    #[serde(default)]
+    value: Option<Decimal>,
+    #[serde(default)]
+    maintenance_rate: Option<Decimal>,
+    #[serde(default)]
+    maintenance_margin: Option<Decimal>,
+}
+
+impl GatePositionDetailEntry {
+    fn resolved_margin_mode(&self) -> MarginMode {
+        if let Some(mode) = self.pos_margin_mode.as_deref() {
+            if mode.eq_ignore_ascii_case("isolated") {
+                return MarginMode::Isolated;
+            }
+            if mode.eq_ignore_ascii_case("cross") {
+                return MarginMode::Cross;
+            }
+        }
+        // 经典合约账户中 leverage > 0 表示逐仓，leverage == 0 表示全仓。
+        if self.leverage.unwrap_or(Decimal::ZERO) > Decimal::ZERO {
+            MarginMode::Isolated
+        } else {
+            MarginMode::Cross
+        }
+    }
+}
+
+fn verify_isolated_leverage_response(text: &str, symbol: &Symbol) -> anyhow::Result<()> {
+    if let Ok(err) = serde_json::from_str::<GateErrorResponse>(text) {
+        anyhow::bail!("gate futures error {}: {}", err.label, err.message);
+    }
+    let entry: GatePositionDetailEntry = serde_json::from_str(text)
+        .with_context(|| format!("failed to parse gate futures set leverage response, raw body: {text}"))?;
+    if entry.resolved_margin_mode() != MarginMode::Isolated {
+        anyhow::bail!("gate futures failed to set {symbol} into isolated margin mode (response: {text})");
+    }
+    Ok(())
+}
+
+fn parse_position_details_raw(text: &str) -> anyhow::Result<Vec<(PerpPositionDetail, Decimal)>> {
+    if let Ok(err) = serde_json::from_str::<GateErrorResponse>(text) {
+        anyhow::bail!("gate futures error {}: {}", err.label, err.message);
+    }
+    let entries: Vec<GatePositionDetailEntry> = serde_json::from_str(text)
+        .with_context(|| format!("failed to parse gate futures positions response, raw body: {text}"))?;
+    let mut out = Vec::new();
+    for e in entries {
+        if e.size.is_zero() {
+            continue;
+        }
+        let Some((base, quote)) = e.contract.split_once('_') else {
+            continue;
+        };
+        if !quote.eq_ignore_ascii_case("USDT") || base.is_empty() {
+            continue;
+        }
+        let margin_mode = e.resolved_margin_mode();
+        let leverage = match margin_mode {
+            MarginMode::Isolated => e.leverage.filter(|v| *v > Decimal::ZERO),
+            MarginMode::Cross => e
+                .leverage
+                .filter(|v| *v > Decimal::ZERO)
+                .or_else(|| e.cross_leverage_limit.filter(|v| *v > Decimal::ZERO)),
+        };
+        let maint_margin = e.maintenance_margin.filter(|v| *v > Decimal::ZERO).or_else(|| {
+            match (e.value, e.maintenance_rate) {
+                (Some(val), Some(rate)) if !val.is_zero() && rate > Decimal::ZERO => Some(val.abs() * rate),
+                _ => None,
+            }
+        });
+        let margin_equity = if margin_mode == MarginMode::Isolated || e.margin > Decimal::ZERO {
+            Some(e.margin + e.unrealised_pnl)
+        } else {
+            None
+        };
+        let margin_ratio = match (maint_margin, margin_equity) {
+            (Some(mm), Some(eq)) => {
+                if mm <= Decimal::ZERO {
+                    Some(Decimal::ZERO)
+                } else if eq > Decimal::ZERO {
+                    Some((mm / eq).round_dp(8))
+                } else {
+                    Some(Decimal::ONE)
+                }
+            }
+            _ => None,
+        };
+        out.push((
+            PerpPositionDetail {
+                symbol: Symbol::new(base, "USDT"),
+                net_qty: e.size,
+                entry_price: e.entry_price.normalize(),
+                mark_price: e.mark_price.normalize(),
+                unrealized_pnl_usdt: e.unrealised_pnl.normalize(),
+                margin_mode,
+                leverage: leverage.map(|v| v.normalize()),
+                isolated_margin_usdt: (margin_mode == MarginMode::Isolated).then(|| e.margin.normalize()),
+                liquidation_price: e.liq_price.filter(|v| *v > Decimal::ZERO).map(|v| v.normalize()),
+                margin_ratio,
+            },
+            e.size,
+        ));
+    }
+    Ok(out)
 }
 
 fn parse_account_user_id(text: &str) -> anyhow::Result<String> {
@@ -1074,5 +1307,73 @@ mod tests {
         assert_eq!(msg["channel"], "futures.orders");
         assert_eq!(msg["payload"], serde_json::json!(["1666", "!all"]));
         assert_eq!(msg["auth"]["method"], "api_key");
+    }
+
+    #[test]
+    fn parses_gate_account_balance_mode_and_position_details() {
+        let acct_ok = r#"{
+            "user": 1666,
+            "currency": "USDT",
+            "total": "1000.5",
+            "unrealised_pnl": "-15.25",
+            "available": "850.5",
+            "in_dual_mode": false
+        }"#;
+        ensure_single_position_mode(acct_ok).unwrap();
+        let bal = parse_account_balance(acct_ok).unwrap();
+        assert_eq!(bal.wallet_balance_usdt, d("1000.5"));
+        assert_eq!(bal.unrealized_pnl_usdt, d("-15.25"));
+        assert_eq!(bal.total_equity_usdt, d("985.25"));
+        assert_eq!(bal.available_usdt, d("850.5"));
+
+        let acct_dual = r#"{"user": 1666, "total": "100", "available": "100", "unrealised_pnl": "0", "in_dual_mode": true}"#;
+        assert!(ensure_single_position_mode(acct_dual).unwrap_err().to_string().contains("in_dual_mode"));
+
+        let positions_json = r#"[
+            {
+                "contract": "PEPE_USDT",
+                "size": -25,
+                "leverage": "2",
+                "pos_margin_mode": "isolated",
+                "value": "200",
+                "margin": "100",
+                "entry_price": "0.008",
+                "mark_price": "0.0088",
+                "liq_price": "0.0155",
+                "unrealised_pnl": "-20",
+                "maintenance_rate": "0.01"
+            },
+            {
+                "contract": "BTC_USDT",
+                "size": 0,
+                "leverage": "0",
+                "entry_price": "0",
+                "mark_price": "65000",
+                "margin": "0",
+                "unrealised_pnl": "0"
+            }
+        ]"#;
+        let list = parse_position_details_raw(positions_json).unwrap();
+        assert_eq!(list.len(), 1);
+        let (p, contracts) = &list[0];
+        assert_eq!(p.symbol, Symbol::new("PEPE", "USDT"));
+        assert_eq!(*contracts, Decimal::from(-25));
+        assert_eq!(p.margin_mode, MarginMode::Isolated);
+        assert_eq!(p.leverage, Some(Decimal::TWO));
+        assert_eq!(p.isolated_margin_usdt, Some(Decimal::from(100)));
+        assert_eq!(p.liquidation_price, Some(d("0.0155")));
+        // mm = 200 * 0.01 = 2.0, equity = 100 - 20 = 80.0 -> ratio = 2 / 80 = 0.025
+        assert_eq!(p.margin_ratio, Some(d("0.025")));
+
+        verify_isolated_leverage_response(
+            r#"{"contract":"PEPE_USDT","size":0,"leverage":"2","pos_margin_mode":"isolated"}"#,
+            &Symbol::new("PEPE", "USDT"),
+        )
+        .unwrap();
+        assert!(verify_isolated_leverage_response(
+            r#"{"contract":"PEPE_USDT","size":0,"leverage":"0","pos_margin_mode":"cross"}"#,
+            &Symbol::new("PEPE", "USDT"),
+        )
+        .is_err());
     }
 }

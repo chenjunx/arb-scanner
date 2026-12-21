@@ -17,11 +17,13 @@ use log::info;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use rust_decimal::Decimal;
-use rust_decimal::prelude::FromPrimitive;
+use rust_decimal::prelude::{FromPrimitive, Signed};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
-use crate::accounting::FundingFeeProvider;
+use crate::accounting::{
+    FundingFeeProvider, FundingIncomeRecord, PerpAccountBalance, PerpAccountProvider, PerpPositionDetail,
+};
 use crate::cli::wiring::{self, ManualLeg};
 use crate::engine::ArbitrageEngine;
 use crate::exchange_info::binance::BinanceExchangeInfoProvider;
@@ -102,12 +104,18 @@ async fn wait_for_shutdown_signal() {
     }
 }
 
-fn order_and_funding<P>(provider: P) -> (Arc<dyn OrderProvider>, Arc<dyn FundingFeeProvider>)
+fn order_account_and_funding<P>(
+    provider: P,
+) -> (
+    Arc<dyn OrderProvider>,
+    Arc<dyn PerpAccountProvider>,
+    Arc<dyn FundingFeeProvider>,
+)
 where
-    P: OrderProvider + FundingFeeProvider + 'static,
+    P: OrderProvider + PerpAccountProvider + FundingFeeProvider + 'static,
 {
     let arc = Arc::new(provider);
-    (arc.clone(), arc)
+    (arc.clone(), arc.clone(), arc)
 }
 
 fn info_providers<P>(
@@ -317,12 +325,14 @@ impl EngineRunner {
                                 proxy.as_deref(),
                             )?);
 
-                            let orders = if live {
-                                let (orders, funding) = order_and_funding(BinanceFuturesOrderProvider::from_env(
-                                    venue.clone(),
-                                    cfg.testnet,
-                                    proxy.as_deref(),
-                                )?);
+                            let (orders, perp_account, funding_fees) = if live {
+                                let (orders, perp_account, funding) = order_account_and_funding(
+                                    BinanceFuturesOrderProvider::from_env(
+                                        venue.clone(),
+                                        cfg.testnet,
+                                        proxy.as_deref(),
+                                    )?,
+                                );
                                 let stream: Box<dyn OrderStreamSource> = Box::new(
                                     BinanceFuturesUserDataStream::from_env(
                                         venue.clone(),
@@ -338,12 +348,20 @@ impl EngineRunner {
                                     stream,
                                     limits: cfg.limits.clone(),
                                 });
-                                funding_providers.insert(venue.clone(), funding);
-                                Some(orders)
+                                funding_providers.insert(venue.clone(), funding.clone());
+                                (Some(orders), Some(perp_account), Some(funding))
                             } else {
-                                BinanceFuturesOrderProvider::from_env(venue.clone(), cfg.testnet, proxy.as_deref())
-                                    .ok()
-                                    .map(|p| Arc::new(p) as Arc<dyn OrderProvider>)
+                                match BinanceFuturesOrderProvider::from_env(
+                                    venue.clone(),
+                                    cfg.testnet,
+                                    proxy.as_deref(),
+                                ) {
+                                    Ok(p) => {
+                                        let (o, a, f) = order_account_and_funding(p);
+                                        (Some(o), Some(a), Some(f))
+                                    }
+                                    Err(_) => (None, None, None),
+                                }
                             };
 
                             if !cfg.symbols.is_empty() {
@@ -363,7 +381,8 @@ impl EngineRunner {
                                     Some(perp_market),
                                     Some(klines),
                                     orders,
-                                ),
+                                )
+                                .with_account_and_funding(perp_account, funding_fees),
                             );
                         }
                         PerpExchange::Gate => {
@@ -385,12 +404,14 @@ impl EngineRunner {
                             let klines: Arc<dyn KlineProvider> =
                                 Arc::new(GateFuturesKlineClient::new(venue.clone(), proxy.as_deref())?);
 
-                            let orders = if live {
-                                let (orders, funding) = order_and_funding(GateFuturesOrderProvider::from_env(
-                                    venue.clone(),
-                                    contract_sizes.clone(),
-                                    proxy.as_deref(),
-                                )?);
+                            let (orders, perp_account, funding_fees) = if live {
+                                let (orders, perp_account, funding) = order_account_and_funding(
+                                    GateFuturesOrderProvider::from_env(
+                                        venue.clone(),
+                                        contract_sizes.clone(),
+                                        proxy.as_deref(),
+                                    )?,
+                                );
                                 let stream: Box<dyn OrderStreamSource> = Box::new(
                                     GateFuturesPrivateOrderStream::from_env(
                                         venue.clone(),
@@ -405,12 +426,17 @@ impl EngineRunner {
                                     stream,
                                     limits: cfg.limits.clone(),
                                 });
-                                funding_providers.insert(venue.clone(), funding);
-                                Some(orders)
+                                funding_providers.insert(venue.clone(), funding.clone());
+                                (Some(orders), Some(perp_account), Some(funding))
                             } else {
-                                GateFuturesOrderProvider::from_env(venue.clone(), contract_sizes, proxy.as_deref())
-                                    .ok()
-                                    .map(|p| Arc::new(p) as Arc<dyn OrderProvider>)
+                                match GateFuturesOrderProvider::from_env(venue.clone(), contract_sizes, proxy.as_deref())
+                                {
+                                    Ok(p) => {
+                                        let (o, a, f) = order_account_and_funding(p);
+                                        (Some(o), Some(a), Some(f))
+                                    }
+                                    Err(_) => (None, None, None),
+                                }
                             };
 
                             if !cfg.symbols.is_empty() {
@@ -429,7 +455,8 @@ impl EngineRunner {
                                     Some(perp_market),
                                     Some(klines),
                                     orders,
-                                ),
+                                )
+                                .with_account_and_funding(perp_account, funding_fees),
                             );
                         }
                         PerpExchange::Okx => {
@@ -439,13 +466,15 @@ impl EngineRunner {
                             let klines: Arc<dyn KlineProvider> =
                                 Arc::new(OkxFuturesKlineClient::new(venue.clone(), proxy.as_deref())?);
 
-                            let orders = if live {
-                                let (orders, funding) = order_and_funding(OkxFuturesOrderProvider::from_env(
-                                    venue.clone(),
-                                    cfg.margin_mode,
-                                    contract_sizes.clone(),
-                                    proxy.as_deref(),
-                                )?);
+                            let (orders, perp_account, funding_fees) = if live {
+                                let (orders, perp_account, funding) = order_account_and_funding(
+                                    OkxFuturesOrderProvider::from_env(
+                                        venue.clone(),
+                                        cfg.margin_mode,
+                                        contract_sizes.clone(),
+                                        proxy.as_deref(),
+                                    )?,
+                                );
                                 let stream: Box<dyn OrderStreamSource> = Box::new(
                                     OkxFuturesPrivateOrderStream::from_env(
                                         venue.clone(),
@@ -460,17 +489,21 @@ impl EngineRunner {
                                     stream,
                                     limits: cfg.limits.clone(),
                                 });
-                                funding_providers.insert(venue.clone(), funding);
-                                Some(orders)
+                                funding_providers.insert(venue.clone(), funding.clone());
+                                (Some(orders), Some(perp_account), Some(funding))
                             } else {
-                                OkxFuturesOrderProvider::from_env(
+                                match OkxFuturesOrderProvider::from_env(
                                     venue.clone(),
                                     cfg.margin_mode,
                                     contract_sizes,
                                     proxy.as_deref(),
-                                )
-                                .ok()
-                                .map(|p| Arc::new(p) as Arc<dyn OrderProvider>)
+                                ) {
+                                    Ok(p) => {
+                                        let (o, a, f) = order_account_and_funding(p);
+                                        (Some(o), Some(a), Some(f))
+                                    }
+                                    Err(_) => (None, None, None),
+                                }
                             };
 
                             if !cfg.symbols.is_empty() {
@@ -489,7 +522,8 @@ impl EngineRunner {
                                     Some(perp_market),
                                     Some(klines),
                                     orders,
-                                ),
+                                )
+                                .with_account_and_funding(perp_account, funding_fees),
                             );
                         }
                         PerpExchange::Bitget => {
@@ -499,12 +533,14 @@ impl EngineRunner {
                             let klines: Arc<dyn KlineProvider> =
                                 Arc::new(BitgetFuturesKlineClient::new(venue.clone(), proxy.as_deref())?);
 
-                            let orders = if live {
-                                let (orders, funding) = order_and_funding(BitgetFuturesOrderProvider::from_env(
-                                    venue.clone(),
-                                    cfg.margin_mode,
-                                    proxy.as_deref(),
-                                )?);
+                            let (orders, perp_account, funding_fees) = if live {
+                                let (orders, perp_account, funding) = order_account_and_funding(
+                                    BitgetFuturesOrderProvider::from_env(
+                                        venue.clone(),
+                                        cfg.margin_mode,
+                                        proxy.as_deref(),
+                                    )?,
+                                );
                                 let stream: Box<dyn OrderStreamSource> = Box::new(
                                     BitgetFuturesPrivateOrderStream::from_env(venue.clone(), proxy.as_deref())
                                         .context("failed to build bitget_futures private order stream")?,
@@ -515,12 +551,20 @@ impl EngineRunner {
                                     stream,
                                     limits: cfg.limits.clone(),
                                 });
-                                funding_providers.insert(venue.clone(), funding);
-                                Some(orders)
+                                funding_providers.insert(venue.clone(), funding.clone());
+                                (Some(orders), Some(perp_account), Some(funding))
                             } else {
-                                BitgetFuturesOrderProvider::from_env(venue.clone(), cfg.margin_mode, proxy.as_deref())
-                                    .ok()
-                                    .map(|p| Arc::new(p) as Arc<dyn OrderProvider>)
+                                match BitgetFuturesOrderProvider::from_env(
+                                    venue.clone(),
+                                    cfg.margin_mode,
+                                    proxy.as_deref(),
+                                ) {
+                                    Ok(p) => {
+                                        let (o, a, f) = order_account_and_funding(p);
+                                        (Some(o), Some(a), Some(f))
+                                    }
+                                    Err(_) => (None, None, None),
+                                }
                             };
 
                             if !cfg.symbols.is_empty() {
@@ -539,7 +583,8 @@ impl EngineRunner {
                                     Some(perp_market),
                                     Some(klines),
                                     orders,
-                                ),
+                                )
+                                .with_account_and_funding(perp_account, funding_fees),
                             );
                         }
                     }
@@ -675,6 +720,9 @@ pub struct MockVenueConfig {
     pub(crate) recent_rates: HashMap<Symbol, Vec<FundingRateRecord>>,
     pub(crate) custom_books: HashMap<Symbol, OrderBookLevels>,
     pub(crate) drop_ws_updates: bool,
+    pub(crate) account_balance: PerpAccountBalance,
+    pub(crate) one_way_mode: bool,
+    pub(crate) funding_incomes: HashMap<Symbol, Vec<FundingIncomeRecord>>,
 }
 
 #[pymethods]
@@ -750,6 +798,14 @@ impl MockVenueConfig {
             recent_rates: HashMap::new(),
             custom_books: HashMap::new(),
             drop_ws_updates: false,
+            account_balance: PerpAccountBalance {
+                wallet_balance_usdt: Decimal::from(10_000),
+                unrealized_pnl_usdt: Decimal::ZERO,
+                total_equity_usdt: Decimal::from(10_000),
+                available_usdt: Decimal::from(10_000),
+            },
+            one_way_mode: true,
+            funding_incomes: HashMap::new(),
         })
     }
 
@@ -758,6 +814,54 @@ impl MockVenueConfig {
     /// 专用于测试策略层 `ctx.reconcile_order(client_order_id)` 主动 REST 查单回补。
     fn set_drop_ws_updates(&mut self, drop: bool) {
         self.drop_ws_updates = drop;
+    }
+
+    /// 向离线沙箱注入该永续合约交易所的初始 USDT 账户资金快照。
+    #[pyo3(signature = (wallet_balance_usdt, *, available_usdt = None, unrealized_pnl_usdt = None))]
+    fn set_account_balance(
+        &mut self,
+        wallet_balance_usdt: &Bound<'_, PyAny>,
+        available_usdt: Option<&Bound<'_, PyAny>>,
+        unrealized_pnl_usdt: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<()> {
+        let wallet = parse_decimal_py(wallet_balance_usdt, "wallet_balance_usdt")?;
+        let upnl = match unrealized_pnl_usdt {
+            Some(v) => parse_decimal_py(v, "unrealized_pnl_usdt")?,
+            None => Decimal::ZERO,
+        };
+        let avail = match available_usdt {
+            Some(v) => parse_decimal_py(v, "available_usdt")?,
+            None => (wallet + upnl).max(Decimal::ZERO),
+        };
+        self.account_balance = PerpAccountBalance {
+            wallet_balance_usdt: wallet,
+            unrealized_pnl_usdt: upnl,
+            total_equity_usdt: wallet + upnl,
+            available_usdt: avail,
+        };
+        Ok(())
+    }
+
+    /// 控制离线沙箱是否处于合规单向持仓模式（默认 `True`；设为 `False` 时 `verify_one_way_mode` 报错）。
+    fn set_one_way_mode(&mut self, one_way: bool) {
+        self.one_way_mode = one_way;
+    }
+
+    /// 向离线沙箱注入某个合约的真实资金费账单流水 `[(income_usdt, time_ms, tran_id), ...]`。
+    fn set_funding_income(&mut self, symbol: &str, records: Vec<(Bound<'_, PyAny>, u64, i64)>) -> PyResult<()> {
+        let sym = parse_venue_symbol(&self.venue, symbol)?;
+        let mut parsed = Vec::with_capacity(records.len());
+        for (inc_obj, ts, tid) in records {
+            parsed.push(FundingIncomeRecord {
+                symbol: sym.clone(),
+                income: parse_decimal_py(&inc_obj, "income")?,
+                time_ms: ts,
+                tran_id: tid,
+            });
+        }
+        parsed.sort_by_key(|r| r.tran_id);
+        self.funding_incomes.insert(sym, parsed);
+        Ok(())
     }
 
     /// 向离线沙箱注入一个模拟永续合约快照（同时自动注册进该 venue 的交易对与精度缓存）。
@@ -1095,18 +1199,29 @@ struct RestingMockOrder {
     symbol: Symbol,
 }
 
+struct MockAccountState {
+    balance: PerpAccountBalance,
+    one_way_mode: bool,
+    symbol_modes: HashMap<Symbol, (MarginMode, u32)>,
+    isolated_margins: HashMap<Symbol, Decimal>,
+    exchange_positions: HashMap<Symbol, (Decimal, Decimal)>,
+}
+
 struct MockOrderProvider {
     venue: Venue,
     bus: Arc<TopicBus>,
     fallback_mid: Decimal,
+    marks_by_symbol: HashMap<Symbol, Decimal>,
     fees_by_symbol: HashMap<Symbol, TradingFee>,
     default_fee: TradingFee,
+    funding_incomes: HashMap<Symbol, Vec<FundingIncomeRecord>>,
     drop_ws_updates: bool,
     position_manager: Arc<PositionManager>,
     update_tx: mpsc::UnboundedSender<ExchangeOrderUpdate>,
     seq: std::sync::atomic::AtomicU64,
     resting: Mutex<HashMap<String, RestingMockOrder>>,
     exchange_orders: Mutex<HashMap<String, OrderResult>>,
+    account_state: Mutex<MockAccountState>,
 }
 
 impl MockOrderProvider {
@@ -1121,8 +1236,86 @@ impl MockOrderProvider {
                 OrderSide::Buy => q.ask,
                 OrderSide::Sell => q.bid,
             },
-            None => self.fallback_mid,
+            None => self.marks_by_symbol.get(symbol).copied().unwrap_or(self.fallback_mid),
         }
+    }
+
+    fn mark_price(&self, symbol: &Symbol) -> Decimal {
+        match self.bus.latest_quote(&Topic::quote(self.venue.clone(), symbol.clone())) {
+            Some(q) => (q.bid + q.ask) / Decimal::TWO,
+            None => self.marks_by_symbol.get(symbol).copied().unwrap_or(self.fallback_mid),
+        }
+    }
+
+    fn apply_fill_to_account(&self, symbol: &Symbol, side: OrderSide, filled_qty: Decimal, price: Decimal, fee: Option<Decimal>) {
+        if filled_qty <= Decimal::ZERO || price <= Decimal::ZERO {
+            return;
+        }
+        let mut state = self.account_state.lock().unwrap();
+        let (mode, leverage) = state
+            .symbol_modes
+            .get(symbol)
+            .copied()
+            .unwrap_or((MarginMode::Cross, 1));
+        let (old_qty, old_entry) = state
+            .exchange_positions
+            .get(symbol)
+            .copied()
+            .unwrap_or((Decimal::ZERO, Decimal::ZERO));
+        let signed_delta = match side {
+            OrderSide::Buy => filled_qty,
+            OrderSide::Sell => -filled_qty,
+        };
+        let new_qty = old_qty + signed_delta;
+
+        if !old_qty.is_zero() && old_qty.signum() != signed_delta.signum() {
+            let closed_qty = signed_delta.abs().min(old_qty.abs());
+            let realized = closed_qty * (price - old_entry) * old_qty.signum();
+            state.balance.wallet_balance_usdt += realized;
+            state.balance.available_usdt += realized;
+
+            if mode == MarginMode::Isolated {
+                if new_qty.is_zero() || old_qty.signum() != new_qty.signum() {
+                    let released = state.isolated_margins.remove(symbol).unwrap_or(Decimal::ZERO);
+                    state.balance.available_usdt += released;
+                } else {
+                    let cur_m = state.isolated_margins.get(symbol).copied().unwrap_or(Decimal::ZERO);
+                    let release = (cur_m * closed_qty / old_qty.abs()).round_dp(8);
+                    if let Some(m) = state.isolated_margins.get_mut(symbol) {
+                        *m = (*m - release).max(Decimal::ZERO);
+                    }
+                    state.balance.available_usdt += release;
+                }
+            }
+        }
+
+        let added_qty = if old_qty.is_zero() || old_qty.signum() == signed_delta.signum() {
+            filled_qty
+        } else {
+            (signed_delta.abs() - old_qty.abs()).max(Decimal::ZERO)
+        };
+        if added_qty > Decimal::ZERO && mode == MarginMode::Isolated {
+            let init_margin = (added_qty * price / Decimal::from(leverage.max(1))).round_dp(8);
+            *state.isolated_margins.entry(symbol.clone()).or_insert(Decimal::ZERO) += init_margin;
+            state.balance.available_usdt -= init_margin;
+        }
+
+        if let Some(f) = fee {
+            state.balance.wallet_balance_usdt -= f;
+            state.balance.available_usdt -= f;
+        }
+
+        if new_qty.is_zero() {
+            state.exchange_positions.remove(symbol);
+        } else if old_qty.is_zero() || old_qty.signum() != new_qty.signum() {
+            state.exchange_positions.insert(symbol.clone(), (new_qty, price));
+        } else if new_qty.abs() > old_qty.abs() {
+            let avg = (old_entry * old_qty.abs() + price * filled_qty) / new_qty.abs();
+            state.exchange_positions.insert(symbol.clone(), (new_qty, avg));
+        } else {
+            state.exchange_positions.insert(symbol.clone(), (new_qty, old_entry));
+        }
+        state.balance.total_equity_usdt = state.balance.wallet_balance_usdt + state.balance.unrealized_pnl_usdt;
     }
 
     fn compute_fee(&self, symbol: &Symbol, filled_qty: Decimal, price: Decimal, is_maker: bool) -> (Option<Decimal>, Option<String>) {
@@ -1229,6 +1422,7 @@ impl OrderProvider for MockOrderProvider {
         }
         let exchange_order_id = self.next_exchange_id();
         let (fee, fee_asset) = self.compute_fee(&req.symbol, filled_qty, px, false);
+        self.apply_fill_to_account(&req.symbol, req.side, filled_qty, px, fee);
         self.record_and_maybe_push(
             &req.symbol,
             req.client_order_id.clone(),
@@ -1261,6 +1455,7 @@ impl OrderProvider for MockOrderProvider {
         };
         let (status, filled_qty, avg_price, fee, fee_asset) = if marketable {
             let (f, fa) = self.compute_fee(&req.symbol, req.quantity, mkt, false);
+            self.apply_fill_to_account(&req.symbol, req.side, req.quantity, mkt, f);
             (OrderStatus::Filled, req.quantity, Some(mkt), f, fa)
         } else {
             (OrderStatus::Expired, Decimal::ZERO, None, None, None)
@@ -1308,6 +1503,7 @@ impl OrderProvider for MockOrderProvider {
             );
         } else if marketable {
             let (fee, fee_asset) = self.compute_fee(&req.symbol, req.quantity, req.price, false);
+            self.apply_fill_to_account(&req.symbol, req.side, req.quantity, req.price, fee);
             self.record_and_maybe_push(
                 &req.symbol,
                 req.client_order_id.clone(),
@@ -1375,6 +1571,199 @@ impl OrderProvider for MockOrderProvider {
 
     async fn perp_position(&self, symbol: &Symbol) -> anyhow::Result<Decimal> {
         Ok(self.position_manager.available_position(&self.venue, symbol))
+    }
+}
+
+#[async_trait]
+impl PerpAccountProvider for MockOrderProvider {
+    fn venue(&self) -> Venue {
+        self.venue.clone()
+    }
+
+    async fn perp_account_balance(&self) -> anyhow::Result<PerpAccountBalance> {
+        let state = self.account_state.lock().unwrap();
+        let upnl = if state.exchange_positions.is_empty() {
+            state.balance.unrealized_pnl_usdt
+        } else {
+            state
+                .exchange_positions
+                .iter()
+                .map(|(sym, &(qty, entry))| (self.mark_price(sym) - entry) * qty)
+                .sum()
+        };
+        Ok(PerpAccountBalance {
+            wallet_balance_usdt: state.balance.wallet_balance_usdt,
+            unrealized_pnl_usdt: upnl,
+            total_equity_usdt: state.balance.wallet_balance_usdt + upnl,
+            available_usdt: state.balance.available_usdt,
+        })
+    }
+
+    async fn perp_positions(&self) -> anyhow::Result<Vec<PerpPositionDetail>> {
+        let state = self.account_state.lock().unwrap();
+        let mmr = Decimal::new(5, 3); // 0.5% 模拟维持保证金率
+        let mut out = Vec::new();
+        for (symbol, &(net_qty, entry_price)) in &state.exchange_positions {
+            if net_qty.is_zero() {
+                continue;
+            }
+            let mark_price = self.mark_price(symbol);
+            let unrealized_pnl_usdt = (mark_price - entry_price) * net_qty;
+            let (margin_mode, lev_u32) = state
+                .symbol_modes
+                .get(symbol)
+                .copied()
+                .unwrap_or((MarginMode::Cross, 1));
+            let notional = net_qty.abs() * mark_price;
+            let maint_margin = notional * mmr;
+
+            let (isolated_margin_usdt, liquidation_price, margin_ratio) = match margin_mode {
+                MarginMode::Isolated => {
+                    let iso_m = state.isolated_margins.get(symbol).copied().unwrap_or(Decimal::ZERO);
+                    let margin_balance = iso_m + unrealized_pnl_usdt;
+                    let ratio = if margin_balance <= Decimal::ZERO {
+                        Some(Decimal::ONE)
+                    } else {
+                        Some((maint_margin / margin_balance).round_dp(6))
+                    };
+                    let liq = if net_qty > Decimal::ZERO {
+                        entry_price - (iso_m - maint_margin) / net_qty
+                    } else {
+                        entry_price + (iso_m - maint_margin) / net_qty.abs()
+                    };
+                    let liq_opt = (liq > Decimal::ZERO).then(|| liq.round_dp(6));
+                    (Some(iso_m), liq_opt, ratio)
+                }
+                MarginMode::Cross => {
+                    let equity = state.balance.wallet_balance_usdt + unrealized_pnl_usdt;
+                    let ratio = if equity <= Decimal::ZERO {
+                        Some(Decimal::ONE)
+                    } else {
+                        Some((maint_margin / equity).round_dp(6))
+                    };
+                    (None, None, ratio)
+                }
+            };
+
+            out.push(PerpPositionDetail {
+                symbol: symbol.clone(),
+                net_qty,
+                entry_price,
+                mark_price,
+                unrealized_pnl_usdt,
+                margin_mode,
+                leverage: Some(Decimal::from(lev_u32)),
+                isolated_margin_usdt,
+                liquidation_price,
+                margin_ratio,
+            });
+        }
+        out.sort_by(|a, b| a.symbol.to_string().cmp(&b.symbol.to_string()));
+        Ok(out)
+    }
+
+    async fn verify_one_way_mode(&self) -> anyhow::Result<()> {
+        let state = self.account_state.lock().unwrap();
+        if !state.one_way_mode {
+            anyhow::bail!(
+                "{} mock account is in hedge/dual-side mode (expected one-way mode)",
+                self.venue
+            );
+        }
+        Ok(())
+    }
+
+    async fn prepare_isolated_symbol(&self, symbol: &Symbol, leverage: u32) -> anyhow::Result<()> {
+        if leverage == 0 {
+            anyhow::bail!("leverage must be >= 1");
+        }
+        let mut state = self.account_state.lock().unwrap();
+        let has_open_pos = state
+            .exchange_positions
+            .get(symbol)
+            .is_some_and(|(qty, _)| !qty.is_zero());
+        let cur_mode = state
+            .symbol_modes
+            .get(symbol)
+            .map(|(m, _)| *m)
+            .unwrap_or(MarginMode::Cross);
+        if has_open_pos && cur_mode == MarginMode::Cross {
+            anyhow::bail!(
+                "cannot switch {}/{symbol} from cross to isolated while holding an open position",
+                self.venue
+            );
+        }
+        state.symbol_modes.insert(symbol.clone(), (MarginMode::Isolated, leverage));
+        Ok(())
+    }
+
+    async fn adjust_isolated_margin(&self, symbol: &Symbol, amount_usdt: Decimal) -> anyhow::Result<()> {
+        if amount_usdt.is_zero() {
+            return Ok(());
+        }
+        let mut state = self.account_state.lock().unwrap();
+        let (mode, _) = state
+            .symbol_modes
+            .get(symbol)
+            .copied()
+            .unwrap_or((MarginMode::Cross, 1));
+        if mode != MarginMode::Isolated {
+            anyhow::bail!("{}/{symbol} is not in isolated margin mode", self.venue);
+        }
+        if !state
+            .exchange_positions
+            .get(symbol)
+            .is_some_and(|(qty, _)| !qty.is_zero())
+        {
+            anyhow::bail!("no active isolated position on {}/{symbol}", self.venue);
+        }
+        if amount_usdt > Decimal::ZERO {
+            if state.balance.available_usdt < amount_usdt {
+                anyhow::bail!(
+                    "insufficient available_usdt on {}: have {}, need {}",
+                    self.venue,
+                    state.balance.available_usdt,
+                    amount_usdt
+                );
+            }
+            *state.isolated_margins.entry(symbol.clone()).or_insert(Decimal::ZERO) += amount_usdt;
+            state.balance.available_usdt -= amount_usdt;
+        } else {
+            let reduce = amount_usdt.abs();
+            let cur = state.isolated_margins.get(symbol).copied().unwrap_or(Decimal::ZERO);
+            if reduce >= cur {
+                anyhow::bail!(
+                    "cannot reduce isolated margin by {} on {}/{symbol} (current isolated margin is {})",
+                    reduce,
+                    self.venue,
+                    cur
+                );
+            }
+            if let Some(m) = state.isolated_margins.get_mut(symbol) {
+                *m -= reduce;
+            }
+            state.balance.available_usdt += reduce;
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl FundingFeeProvider for MockOrderProvider {
+    fn venue(&self) -> Venue {
+        self.venue.clone()
+    }
+
+    async fn funding_income(
+        &self,
+        symbol: &Symbol,
+        start_time_ms: Option<u64>,
+    ) -> anyhow::Result<Vec<FundingIncomeRecord>> {
+        let list = self.funding_incomes.get(symbol).cloned().unwrap_or_default();
+        Ok(list
+            .into_iter()
+            .filter(|r| start_time_ms.is_none_or(|s| r.time_ms >= s))
+            .collect())
     }
 }
 
@@ -1559,6 +1948,10 @@ impl MockRunner {
                         .iter()
                         .map(|s| (s.symbol.clone(), s.fee))
                         .collect();
+                    let marks_by_symbol: HashMap<Symbol, Decimal> = snapshots
+                        .iter()
+                        .map(|s| (s.symbol.clone(), s.mark_price))
+                        .collect();
                     let cache = Arc::new(PrecisionCache::from_precisions(precisions.clone()));
                     let (info, funding_rates, perp_market) = info_providers(MockExchangeInfo {
                         venue: cfg.venue.clone(),
@@ -1577,22 +1970,34 @@ impl MockRunner {
                     });
 
                     let (tx, rx) = mpsc::unbounded_channel();
-                    let orders: Arc<dyn OrderProvider> = Arc::new(MockOrderProvider {
+                    let mock_provider = Arc::new(MockOrderProvider {
                         venue: cfg.venue.clone(),
                         bus: bus.clone(),
                         fallback_mid: cfg.initial_mid,
+                        marks_by_symbol,
                         fees_by_symbol,
                         default_fee: TradingFee {
                             maker_bps: Decimal::TWO,
                             taker_bps: Decimal::from(5),
                         },
+                        funding_incomes: cfg.funding_incomes.clone(),
                         drop_ws_updates: cfg.drop_ws_updates,
                         position_manager: position_manager.clone(),
                         update_tx: tx,
                         seq: std::sync::atomic::AtomicU64::new(0),
                         resting: Mutex::new(HashMap::new()),
                         exchange_orders: Mutex::new(HashMap::new()),
+                        account_state: Mutex::new(MockAccountState {
+                            balance: cfg.account_balance.clone(),
+                            one_way_mode: cfg.one_way_mode,
+                            symbol_modes: HashMap::new(),
+                            isolated_margins: HashMap::new(),
+                            exchange_positions: HashMap::new(),
+                        }),
                     });
+                    let orders: Arc<dyn OrderProvider> = mock_provider.clone();
+                    let perp_account: Arc<dyn PerpAccountProvider> = mock_provider.clone();
+                    let funding_fees: Arc<dyn FundingFeeProvider> = mock_provider;
                     order_providers.insert(cfg.venue.clone(), orders.clone());
                     adapters.insert(
                         cfg.venue.clone(),
@@ -1609,6 +2014,7 @@ impl MockRunner {
                             Some(klines),
                             Some(orders),
                         )
+                        .with_account_and_funding(Some(perp_account), Some(funding_fees))
                         .with_preloaded_precision(cache),
                     );
                     if let Some(ms) = cfg.tick_interval_ms {

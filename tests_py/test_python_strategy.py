@@ -381,3 +381,164 @@ def test_reconcile_order_recovers_dropped_ws_fill_and_fee_idempotently() -> None
     assert checks["unknown_cid"] is None
     assert events_by_kind == ["accepted", "filled"]
 
+
+def test_perp_account_isolated_2x_to_1x_margin_and_funding_income() -> None:
+    checks: dict[str, object] = {}
+
+    class Step4AccountStrategy:
+        name = "pytest_step4_account"
+
+        def __init__(self) -> None:
+            self.phase = 0
+
+        def init(self, ctx: arb.StrategyContext) -> None:
+            ctx.verify_one_way_mode("binance")
+            with pytest.raises(RuntimeError, match="hedge/dual-side mode"):
+                ctx.verify_one_way_mode("okx")
+
+            bal0 = ctx.perp_account_balance("binance")
+            checks["init_equity"] = bal0.total_equity_usdt_str
+            checks["init_avail"] = bal0.available_usdt_str
+
+            all_inc = ctx.funding_income("binance", "BTC/USDT")
+            filtered_inc = ctx.funding_income("binance", "BTC/USDT", start_ms=1700010000000)
+            checks["all_inc"] = [(r.income_str, r.time_ms, r.tran_id) for r in all_inc]
+            checks["filtered_inc"] = [(r.income_str, r.time_ms, r.tran_id) for r in filtered_inc]
+
+            ctx.prepare_isolated_symbol("binance", "BTCUSDT", leverage=2)
+            ctx.subscribe_quote("binance", "BTC/USDT")
+
+        def on_quote(self, _ctx: arb.StrategyContext, _venue: str, _symbol: str, _quote: arb.PyQuote) -> None:
+            pass
+
+        def on_timer(self, ctx: arb.StrategyContext, _now_ms: int) -> None:
+            if self.phase == 0:
+                self.phase = 1
+                ctx.publish_mock_quote("binance", "BTC/USDT", bid="50000", ask="50000")
+                ctx.submit_market_order(
+                    "binance",
+                    "BTC/USDT",
+                    "buy",
+                    base_qty="0.02",
+                    client_order_id="cid-open-iso",
+                )
+
+        def on_order_event(self, ctx: arb.StrategyContext, event: arb.PyOrderEvent) -> None:
+            if event.kind != "filled":
+                return
+            if event.client_order_id == "cid-open-iso":
+                pos_2x = ctx.perp_positions("binance")
+                assert len(pos_2x) == 1
+                p2 = pos_2x[0]
+                checks["p2_symbol"] = p2.symbol
+                checks["p2_qty"] = p2.net_qty_str
+                checks["p2_mode"] = p2.margin_mode
+                checks["p2_lev"] = p2.leverage_str
+                checks["p2_iso_margin"] = p2.isolated_margin_usdt_str
+                checks["p2_liq"] = p2.liquidation_price_str
+                checks["p2_margin_ratio"] = p2.margin_ratio_str
+
+                with pytest.raises(TypeError, match="float is rejected"):
+                    ctx.adjust_isolated_margin("binance", "BTC/USDT", 500.0)  # type: ignore[arg-type]
+
+                # 2x 开仓后追加另外 50% 本金（500 USDT），实现有效 1x 逐仓去强平化
+                ctx.adjust_isolated_margin("binance", "BTC/USDT", Decimal("500"))
+
+                pos_1x = ctx.perp_positions("binance")
+                assert len(pos_1x) == 1
+                p1 = pos_1x[0]
+                checks["p1_iso_margin"] = p1.isolated_margin_usdt_str
+                checks["p1_liq"] = p1.liquidation_price_str
+                checks["p1_margin_ratio"] = p1.margin_ratio_str
+
+                bal1 = ctx.perp_account_balance("binance")
+                checks["mid_wallet"] = bal1.wallet_balance_usdt_str
+                checks["mid_avail"] = bal1.available_usdt_str
+
+                ctx.submit_market_order(
+                    "binance",
+                    "BTC/USDT",
+                    "sell",
+                    base_qty="0.02",
+                    reduce_only=True,
+                    client_order_id="cid-close-iso",
+                )
+            elif event.client_order_id == "cid-close-iso":
+                checks["final_positions_len"] = len(ctx.perp_positions("binance"))
+                bal2 = ctx.perp_account_balance("binance")
+                checks["final_wallet"] = bal2.wallet_balance_usdt_str
+                checks["final_avail"] = bal2.available_usdt_str
+                ctx.request_stop()
+
+    b_cfg = arb.MockVenueConfig("binance", ["BTC/USDT"], initial_mid="50000", tick_interval_ms=0)
+    b_cfg.add_snapshot("BTC/USDT", mark_price="50000", index_price="50000", maker_bps="2", taker_bps="5")
+    b_cfg.set_account_balance(Decimal("5000"))
+    b_cfg.set_funding_income(
+        "BTC/USDT",
+        [
+            (Decimal("2.50"), 1700028800000, 102),
+            (Decimal("-1.25"), 1700000000000, 101),
+        ],
+    )
+
+    o_cfg = arb.MockVenueConfig("okx", ["BTC/USDT"], initial_mid="50000", tick_interval_ms=0)
+    o_cfg.set_one_way_mode(False)
+
+    runner = arb.MockRunner(venues=[b_cfg, o_cfg], timer_interval_ms=25, max_runtime_ms=3000)
+    runner.run(Step4AccountStrategy())
+
+    assert checks["init_equity"] == "5000"
+    assert checks["init_avail"] == "5000"
+    assert checks["all_inc"] == [
+        ("-1.25", 1700000000000, 101),
+        ("2.5", 1700028800000, 102),
+    ]
+    assert checks["filtered_inc"] == [("2.5", 1700028800000, 102)]
+
+    assert checks["p2_symbol"] == "BTC/USDT"
+    assert checks["p2_qty"] == "0.02"
+    assert checks["p2_mode"] == "isolated"
+    assert checks["p2_lev"] == "2"
+    assert checks["p2_iso_margin"] == "500"
+    assert checks["p2_liq"] == "25250"
+    assert checks["p2_margin_ratio"] == "0.01"
+
+    assert checks["p1_iso_margin"] == "1000"
+    assert checks["p1_liq"] == "250"
+    assert checks["p1_margin_ratio"] == "0.005"
+    assert checks["mid_wallet"] == "4999.5"
+    assert checks["mid_avail"] == "3999.5"
+
+    assert checks["final_positions_len"] == 0
+    assert checks["final_wallet"] == "4999"
+    assert checks["final_avail"] == "4999"
+
+
+def test_engine_runner_live_false_blocks_isolated_margin_write_ops() -> None:
+    checks: dict[str, object] = {}
+
+    class PaperSafetyLockStrategy:
+        name = "pytest_paper_safety_lock"
+
+        def init(self, ctx: arb.StrategyContext) -> None:
+            checks["is_live"] = ctx.is_live
+            with pytest.raises(RuntimeError, match=r"prepare_isolated_symbol is disabled when EngineRunner\(live=False\)"):
+                ctx.prepare_isolated_symbol("binance", "BTC/USDT", 2)
+            with pytest.raises(RuntimeError, match=r"adjust_isolated_margin is disabled when EngineRunner\(live=False\)"):
+                ctx.adjust_isolated_margin("binance", "BTC/USDT", "100")
+            checks["blocked"] = True
+            ctx.request_stop()
+
+    runner = arb.EngineRunner(
+        venues=[arb.VenueConfig("binance", symbols=[])],
+        live=False,
+        report_interval_secs=0,
+        funding_interval_secs=0,
+        timer_interval_ms=None,
+    )
+    runner.run(PaperSafetyLockStrategy())
+
+    assert checks["is_live"] is False
+    assert checks["blocked"] is True
+
+

@@ -10,12 +10,13 @@ use pyo3::prelude::*;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 
+use crate::accounting::{FundingIncomeRecord, PerpAccountBalance, PerpPositionDetail};
 use crate::exchange_info::types::{
     FundingRateRecord, PerpContractSpec, PerpMarketSnapshot, PredictedFundingRate, TradingFee,
 };
 use crate::market_data::Kline;
 use crate::market_data::orderbook::{OrderBookLevels, describe_order_book};
-use crate::order::types::{OrderSide, OrderStatus};
+use crate::order::types::{MarginMode, OrderSide, OrderStatus};
 use crate::order_manager::types::{Order, OrderEvent};
 use crate::types::Quote;
 
@@ -1114,6 +1115,244 @@ impl PyPerpMarketSnapshot {
             self.index_price_str(),
             self.quote_volume_24h_str(),
             self.inner.is_trading
+        )
+    }
+}
+
+/// USDT 永续合约账户资金快照封装。
+#[pyclass(name = "PyPerpAccountBalance", frozen)]
+#[derive(Clone)]
+pub struct PyPerpAccountBalance {
+    pub(crate) inner: PerpAccountBalance,
+}
+
+impl From<PerpAccountBalance> for PyPerpAccountBalance {
+    fn from(inner: PerpAccountBalance) -> Self {
+        Self { inner }
+    }
+}
+
+#[pymethods]
+impl PyPerpAccountBalance {
+    #[getter]
+    fn wallet_balance_usdt(&self) -> f64 {
+        dec_to_f64(self.inner.wallet_balance_usdt)
+    }
+
+    #[getter]
+    fn wallet_balance_usdt_str(&self) -> String {
+        self.inner.wallet_balance_usdt.normalize().to_string()
+    }
+
+    #[getter]
+    fn unrealized_pnl_usdt(&self) -> f64 {
+        dec_to_f64(self.inner.unrealized_pnl_usdt)
+    }
+
+    #[getter]
+    fn unrealized_pnl_usdt_str(&self) -> String {
+        self.inner.unrealized_pnl_usdt.normalize().to_string()
+    }
+
+    #[getter]
+    fn total_equity_usdt(&self) -> f64 {
+        dec_to_f64(self.inner.total_equity_usdt)
+    }
+
+    #[getter]
+    fn total_equity_usdt_str(&self) -> String {
+        self.inner.total_equity_usdt.normalize().to_string()
+    }
+
+    #[getter]
+    fn available_usdt(&self) -> f64 {
+        dec_to_f64(self.inner.available_usdt)
+    }
+
+    #[getter]
+    fn available_usdt_str(&self) -> String {
+        self.inner.available_usdt.normalize().to_string()
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "PyPerpAccountBalance(equity='{}', wallet='{}', available='{}', upnl='{}')",
+            self.total_equity_usdt_str(),
+            self.wallet_balance_usdt_str(),
+            self.available_usdt_str(),
+            self.unrealized_pnl_usdt_str()
+        )
+    }
+}
+
+/// 单个活跃永续合约持仓与逐仓风险快照封装。
+#[pyclass(name = "PyPerpPosition", frozen)]
+#[derive(Clone)]
+pub struct PyPerpPosition {
+    pub(crate) inner: PerpPositionDetail,
+}
+
+impl From<PerpPositionDetail> for PyPerpPosition {
+    fn from(inner: PerpPositionDetail) -> Self {
+        Self { inner }
+    }
+}
+
+#[pymethods]
+impl PyPerpPosition {
+    #[getter]
+    fn symbol(&self) -> String {
+        self.inner.symbol.to_string()
+    }
+
+    #[getter]
+    fn net_qty(&self) -> f64 {
+        dec_to_f64(self.inner.net_qty)
+    }
+
+    #[getter]
+    fn net_qty_str(&self) -> String {
+        self.inner.net_qty.normalize().to_string()
+    }
+
+    #[getter]
+    fn entry_price(&self) -> f64 {
+        dec_to_f64(self.inner.entry_price)
+    }
+
+    #[getter]
+    fn entry_price_str(&self) -> String {
+        self.inner.entry_price.normalize().to_string()
+    }
+
+    #[getter]
+    fn mark_price(&self) -> f64 {
+        dec_to_f64(self.inner.mark_price)
+    }
+
+    #[getter]
+    fn mark_price_str(&self) -> String {
+        self.inner.mark_price.normalize().to_string()
+    }
+
+    #[getter]
+    fn unrealized_pnl_usdt(&self) -> f64 {
+        dec_to_f64(self.inner.unrealized_pnl_usdt)
+    }
+
+    #[getter]
+    fn unrealized_pnl_usdt_str(&self) -> String {
+        self.inner.unrealized_pnl_usdt.normalize().to_string()
+    }
+
+    #[getter]
+    fn margin_mode(&self) -> &'static str {
+        match self.inner.margin_mode {
+            MarginMode::Isolated => "isolated",
+            MarginMode::Cross => "cross",
+        }
+    }
+
+    #[getter]
+    fn leverage(&self) -> Option<f64> {
+        self.inner.leverage.map(dec_to_f64)
+    }
+
+    #[getter]
+    fn leverage_str(&self) -> Option<String> {
+        self.inner.leverage.map(|v| v.normalize().to_string())
+    }
+
+    #[getter]
+    fn isolated_margin_usdt(&self) -> Option<f64> {
+        self.inner.isolated_margin_usdt.map(dec_to_f64)
+    }
+
+    #[getter]
+    fn isolated_margin_usdt_str(&self) -> Option<String> {
+        self.inner.isolated_margin_usdt.map(|v| v.normalize().to_string())
+    }
+
+    #[getter]
+    fn liquidation_price(&self) -> Option<f64> {
+        self.inner.liquidation_price.map(dec_to_f64)
+    }
+
+    #[getter]
+    fn liquidation_price_str(&self) -> Option<String> {
+        self.inner.liquidation_price.map(|v| v.normalize().to_string())
+    }
+
+    #[getter]
+    fn margin_ratio(&self) -> Option<f64> {
+        self.inner.margin_ratio.map(dec_to_f64)
+    }
+
+    #[getter]
+    fn margin_ratio_str(&self) -> Option<String> {
+        self.inner.margin_ratio.map(|v| v.normalize().to_string())
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "PyPerpPosition(symbol='{}', net_qty='{}', mode='{}', iso_margin={:?}, liq={:?}, margin_ratio={:?})",
+            self.symbol(),
+            self.net_qty_str(),
+            self.margin_mode(),
+            self.isolated_margin_usdt_str(),
+            self.liquidation_price_str(),
+            self.margin_ratio_str()
+        )
+    }
+}
+
+/// 交易所签名账单返回的真实资金费结算流水记录。
+#[pyclass(name = "PyFundingIncome", frozen)]
+#[derive(Clone)]
+pub struct PyFundingIncome {
+    pub(crate) inner: FundingIncomeRecord,
+}
+
+impl From<FundingIncomeRecord> for PyFundingIncome {
+    fn from(inner: FundingIncomeRecord) -> Self {
+        Self { inner }
+    }
+}
+
+#[pymethods]
+impl PyFundingIncome {
+    #[getter]
+    fn symbol(&self) -> String {
+        self.inner.symbol.to_string()
+    }
+
+    #[getter]
+    fn income(&self) -> f64 {
+        dec_to_f64(self.inner.income)
+    }
+
+    #[getter]
+    fn income_str(&self) -> String {
+        self.inner.income.normalize().to_string()
+    }
+
+    #[getter]
+    fn time_ms(&self) -> u64 {
+        self.inner.time_ms
+    }
+
+    #[getter]
+    fn tran_id(&self) -> i64 {
+        self.inner.tran_id
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "PyFundingIncome(symbol='{}', income='{}', time_ms={}, tran_id={})",
+            self.symbol(),
+            self.income_str(),
+            self.inner.time_ms,
+            self.inner.tran_id
         )
     }
 }

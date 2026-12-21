@@ -14,6 +14,8 @@ pub mod tracker;
 pub use balance_stream::{BalanceStreamSource, BalanceUpdate};
 pub use lease::{AlwaysHeldFundingLease, FundingLease, RedisFundingLease};
 pub use cursor_store::{FundingCursor, FundingCursorStore, InMemoryFundingCursorStore};
-pub use provider::{FundingFeeProvider, FundingIncomeRecord};
+pub use provider::{
+    FundingFeeProvider, FundingIncomeRecord, PerpAccountBalance, PerpAccountProvider, PerpPositionDetail,
+};
 pub use redis_store::RedisFundingCursorStore;
 pub use tracker::FundingFeeTracker;

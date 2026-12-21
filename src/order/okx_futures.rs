@@ -13,7 +13,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use crate::exchange_info::okx::{OkxResponse, okx_swap_inst_id, opt_decimal, parse_okx_data, parse_okx_swap_inst_id};
-use crate::accounting::FundingIncomeRecord;
+use crate::accounting::{FundingIncomeRecord, PerpAccountBalance, PerpPositionDetail};
 use crate::market_data::now_ms;
 use crate::net::connect_tcp;
 use crate::order_manager::OrderManager;
@@ -178,6 +178,57 @@ impl OkxFuturesOrderProvider {
             }
         }
         anyhow::bail!("okx funding bills for {inst_id} exceed {FUNDING_MAX_PAGES} pages, refusing partial result")
+    }
+
+    /// `GET /api/v5/account/balance?ccy=USDT`：读取 USDT 账户余额与总净值快照。
+    pub(crate) async fn account_balance(&self) -> anyhow::Result<PerpAccountBalance> {
+        let text = self
+            .signed_request(reqwest::Method::GET, "/api/v5/account/balance", &[("ccy", "USDT")], None)
+            .await?;
+        parse_account_balance(&text)
+    }
+
+    /// `GET /api/v5/account/positions?instType=SWAP`：批量读取当前活跃 USDT 永续持仓并换算为币数与正向风险度。
+    pub(crate) async fn position_details(&self) -> anyhow::Result<Vec<PerpPositionDetail>> {
+        let text = self
+            .signed_request(reqwest::Method::GET, "/api/v5/account/positions", &[("instType", "SWAP")], None)
+            .await?;
+        let raw_list = parse_position_details_raw(&text)?;
+        let mut out = Vec::with_capacity(raw_list.len());
+        for (mut item, contracts) in raw_list {
+            item.net_qty = self.contract_sizes.from_contracts(&item.symbol, contracts).await?;
+            out.push(item);
+        }
+        Ok(out)
+    }
+
+    /// `GET /api/v5/account/config`：只读核验单向持仓模式 `net_mode`（`acctLv=3/4` 打警告放行，`acctLv=1` 报错）。
+    pub(crate) async fn verify_one_way_account_mode(&self) -> anyhow::Result<()> {
+        let text = self.signed_request(reqwest::Method::GET, "/api/v5/account/config", &[], None).await?;
+        ensure_net_mode(&text)
+    }
+
+    /// `POST /api/v5/account/set-leverage`：设置单个合约逐仓（`mgnMode=isolated`）下的表观杠杆倍数。
+    pub(crate) async fn prepare_isolated_symbol(&self, symbol: &Symbol, leverage: u32) -> anyhow::Result<()> {
+        let body = build_set_isolated_leverage_body(symbol, leverage)?;
+        let text = self
+            .signed_request(reqwest::Method::POST, "/api/v5/account/set-leverage", &[], Some(body))
+            .await?;
+        parse_okx_data::<serde_json::Value>(&text, "set-leverage").map(|_| ())
+    }
+
+    /// `POST /api/v5/account/position/margin-balance`：调节单向持仓（`posSide=net`）下的逐仓保证金。
+    pub(crate) async fn adjust_isolated_margin(&self, symbol: &Symbol, amount_usdt: Decimal) -> anyhow::Result<()> {
+        let body = build_adjust_margin_body(symbol, amount_usdt)?;
+        let text = self
+            .signed_request(
+                reqwest::Method::POST,
+                "/api/v5/account/position/margin-balance",
+                &[],
+                Some(body),
+            )
+            .await?;
+        parse_okx_data::<serde_json::Value>(&text, "position margin-balance").map(|_| ())
     }
 }
 
@@ -568,15 +619,183 @@ fn parse_funding_bills(text: &str, symbol: &Symbol) -> anyhow::Result<(Vec<Fundi
 struct AccountConfig {
     #[serde(default)]
     pos_mode: String,
+    #[serde(default)]
+    acct_lv: String,
 }
 
 fn ensure_net_mode(text: &str) -> anyhow::Result<()> {
     let configs: Vec<AccountConfig> = parse_okx_data(text, "account config")?;
-    let pos_mode = configs.first().map(|c| c.pos_mode.as_str()).unwrap_or_default();
-    if pos_mode != "net_mode" {
-        anyhow::bail!("okx 账户持仓模式是 '{pos_mode}'，需要先在交易所改成单向持仓(net_mode)");
+    let cfg = configs.first().context("okx account config response has no data")?;
+    if cfg.pos_mode != "net_mode" {
+        anyhow::bail!("okx 账户持仓模式是 '{}'，需要先在交易所改成单向持仓(net_mode)", cfg.pos_mode);
+    }
+    if cfg.acct_lv == "1" {
+        anyhow::bail!("okx 账户等级是简单模式(acctLv=1)，不支持永续合约交易");
+    }
+    if cfg.acct_lv == "3" || cfg.acct_lv == "4" {
+        warn!(
+            "okx 账户当前处于跨币种/组合保证金模式(acctLv={})，实盘下单与设杠杆须保持 isolated 逐仓模式以隔离单币风险",
+            cfg.acct_lv
+        );
     }
     Ok(())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OkxBalanceDetail {
+    #[serde(default)]
+    ccy: String,
+    #[serde(default)]
+    cash_bal: String,
+    #[serde(default)]
+    upl: String,
+    #[serde(default)]
+    eq: String,
+    #[serde(default)]
+    avail_bal: String,
+    #[serde(default)]
+    avail_eq: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OkxBalanceEnvelope {
+    #[serde(default)]
+    details: Vec<OkxBalanceDetail>,
+}
+
+fn parse_account_balance(text: &str) -> anyhow::Result<PerpAccountBalance> {
+    let data: Vec<OkxBalanceEnvelope> = parse_okx_data(text, "account balance")?;
+    let detail = data
+        .into_iter()
+        .flat_map(|e| e.details.into_iter())
+        .find(|d| d.ccy.eq_ignore_ascii_case("USDT"));
+    let Some(d) = detail else {
+        return Ok(PerpAccountBalance {
+            wallet_balance_usdt: Decimal::ZERO,
+            unrealized_pnl_usdt: Decimal::ZERO,
+            total_equity_usdt: Decimal::ZERO,
+            available_usdt: Decimal::ZERO,
+        });
+    };
+    let wallet = opt_decimal(&d.cash_bal).unwrap_or(Decimal::ZERO);
+    let upnl = opt_decimal(&d.upl).unwrap_or(Decimal::ZERO);
+    let equity = opt_decimal(&d.eq).unwrap_or(wallet + upnl);
+    let avail = opt_decimal(&d.avail_bal)
+        .or_else(|| opt_decimal(&d.avail_eq))
+        .unwrap_or(Decimal::ZERO);
+    Ok(PerpAccountBalance {
+        wallet_balance_usdt: wallet.normalize(),
+        unrealized_pnl_usdt: upnl.normalize(),
+        total_equity_usdt: equity.normalize(),
+        available_usdt: avail.normalize(),
+    })
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OkxPositionDetailEntry {
+    #[serde(default)]
+    inst_id: String,
+    #[serde(default)]
+    mgn_mode: String,
+    #[serde(default)]
+    pos_side: String,
+    #[serde(default)]
+    pos: String,
+    #[serde(default)]
+    avg_px: String,
+    #[serde(default)]
+    mark_px: String,
+    #[serde(default)]
+    upl: String,
+    #[serde(default)]
+    lever: String,
+    #[serde(default)]
+    margin: String,
+    #[serde(default)]
+    liq_px: String,
+    /// OKX 原始 `mgnRatio` 定义为 `(margin + upl) / mmr`（越大越安全，`1.0` 为强平线），解析时必须取倒数归一化！
+    #[serde(default)]
+    mgn_ratio: String,
+}
+
+/// 解析 OKX 活跃 USDT-SWAP 持仓详情，返回 `(尚未把张转成币的 PerpPositionDetail, 带符号张数)`。
+fn parse_position_details_raw(text: &str) -> anyhow::Result<Vec<(PerpPositionDetail, Decimal)>> {
+    let entries: Vec<OkxPositionDetailEntry> = parse_okx_data(text, "positions")?;
+    let mut out = Vec::new();
+    for e in entries {
+        let raw_pos = opt_decimal(&e.pos).unwrap_or(Decimal::ZERO);
+        let signed_contracts = match e.pos_side.as_str() {
+            "long" => raw_pos.abs(),
+            "short" => -raw_pos.abs(),
+            _ => raw_pos,
+        };
+        if signed_contracts.is_zero() {
+            continue;
+        }
+        let Some(symbol) = parse_okx_swap_inst_id(&e.inst_id) else {
+            continue;
+        };
+        let margin_mode = if e.mgn_mode.eq_ignore_ascii_case("isolated") {
+            MarginMode::Isolated
+        } else {
+            MarginMode::Cross
+        };
+        let margin_ratio = opt_decimal(&e.mgn_ratio).map(|mr| {
+            if mr > Decimal::ZERO {
+                (Decimal::ONE / mr).round_dp(8)
+            } else {
+                Decimal::ONE
+            }
+        });
+        out.push((
+            PerpPositionDetail {
+                symbol,
+                net_qty: signed_contracts,
+                entry_price: opt_decimal(&e.avg_px).unwrap_or(Decimal::ZERO).normalize(),
+                mark_price: opt_decimal(&e.mark_px).unwrap_or(Decimal::ZERO).normalize(),
+                unrealized_pnl_usdt: opt_decimal(&e.upl).unwrap_or(Decimal::ZERO).normalize(),
+                margin_mode,
+                leverage: opt_decimal(&e.lever).filter(|v| *v > Decimal::ZERO).map(|v| v.normalize()),
+                isolated_margin_usdt: (margin_mode == MarginMode::Isolated)
+                    .then(|| opt_decimal(&e.margin))
+                    .flatten()
+                    .map(|v| v.normalize()),
+                liquidation_price: opt_decimal(&e.liq_px)
+                    .filter(|v| *v > Decimal::ZERO)
+                    .map(|v| v.normalize()),
+                margin_ratio,
+            },
+            signed_contracts,
+        ));
+    }
+    Ok(out)
+}
+
+fn build_set_isolated_leverage_body(symbol: &Symbol, leverage: u32) -> anyhow::Result<serde_json::Value> {
+    if leverage == 0 {
+        anyhow::bail!("okx leverage must be >= 1, got 0");
+    }
+    Ok(serde_json::json!({
+        "instId": okx_swap_inst_id(symbol),
+        "lever": leverage.to_string(),
+        "mgnMode": "isolated",
+    }))
+}
+
+fn build_adjust_margin_body(symbol: &Symbol, amount_usdt: Decimal) -> anyhow::Result<serde_json::Value> {
+    if amount_usdt.is_zero() {
+        anyhow::bail!("okx isolated margin adjustment amount must be non-zero");
+    }
+    let op_type = if amount_usdt > Decimal::ZERO { "add" } else { "reduce" };
+    Ok(serde_json::json!({
+        "instId": okx_swap_inst_id(symbol),
+        "posSide": "net",
+        "type": op_type,
+        "amt": amount_usdt.abs().normalize().to_string(),
+    }))
 }
 
 fn parse_positions(text: &str) -> anyhow::Result<Decimal> {
@@ -1031,5 +1250,58 @@ mod tests {
         assert_eq!(msg["op"], "login");
         assert_eq!(msg["args"][0]["timestamp"], "1538054050");
         assert_eq!(msg["args"][0]["sign"], okx_sign("s", "1538054050GET/users/self/verify"));
+    }
+
+    #[test]
+    fn net_mode_allows_acct_lv_3_with_warning_and_rejects_simple_mode() {
+        ensure_net_mode(r#"{"code":"0","msg":"","data":[{"posMode":"net_mode","acctLv":"3"}]}"#).unwrap();
+        assert!(
+            ensure_net_mode(r#"{"code":"0","msg":"","data":[{"posMode":"net_mode","acctLv":"1"}]}"#)
+                .unwrap_err()
+                .to_string()
+                .contains("acctLv=1")
+        );
+    }
+
+    #[test]
+    fn parses_okx_balance_and_inverts_mgn_ratio() {
+        let bal_json = r#"{"code":"0","msg":"","data":[{"totalEq":"500","details":[
+            {"ccy":"USDT","cashBal":"500.5","upl":"-5.5","eq":"495.0","availBal":"","availEq":"395.0"}
+        ]}]}"#;
+        let bal = parse_account_balance(bal_json).unwrap();
+        assert_eq!(bal.wallet_balance_usdt, "500.5".parse().unwrap());
+        assert_eq!(bal.unrealized_pnl_usdt, "-5.5".parse().unwrap());
+        assert_eq!(bal.total_equity_usdt, "495".parse().unwrap());
+        assert_eq!(bal.available_usdt, "395".parse().unwrap());
+
+        let pos_json = r#"{"code":"0","msg":"","data":[
+            {"instId":"PEPE-USDT-SWAP","mgnMode":"isolated","posSide":"net","pos":"-10","avgPx":"0.01","markPx":"0.011",
+             "upl":"-1.0","lever":"2","margin":"50.0","liqPx":"0.019","mgnRatio":"10.0"},
+            {"instId":"BTC-USDT-SWAP","mgnMode":"cross","posSide":"net","pos":"0","avgPx":"0","markPx":"65000"}
+        ]}"#;
+        let list = parse_position_details_raw(pos_json).unwrap();
+        assert_eq!(list.len(), 1);
+        let (p, contracts) = &list[0];
+        assert_eq!(p.symbol, Symbol::new("PEPE", "USDT"));
+        assert_eq!(*contracts, Decimal::from(-10));
+        assert_eq!(p.margin_mode, MarginMode::Isolated);
+        assert_eq!(p.isolated_margin_usdt, Some(Decimal::from(50)));
+        assert_eq!(p.liquidation_price, Some("0.019".parse().unwrap()));
+        // 关键防坑断言：OKX mgnRatio=10.0 (1000% 安全) 必须取倒数转为 0.10 (10% 风险度)
+        assert_eq!(p.margin_ratio, Some("0.10".parse().unwrap()));
+
+        let lev_body = build_set_isolated_leverage_body(&Symbol::new("PEPE", "USDT"), 2).unwrap();
+        assert_eq!(lev_body["instId"], "PEPE-USDT-SWAP");
+        assert_eq!(lev_body["lever"], "2");
+        assert_eq!(lev_body["mgnMode"], "isolated");
+
+        let add_body = build_adjust_margin_body(&Symbol::new("PEPE", "USDT"), "50.25".parse().unwrap()).unwrap();
+        assert_eq!(add_body["type"], "add");
+        assert_eq!(add_body["amt"], "50.25");
+        assert_eq!(add_body["posSide"], "net");
+
+        let red_body = build_adjust_margin_body(&Symbol::new("PEPE", "USDT"), "-12.50".parse().unwrap()).unwrap();
+        assert_eq!(red_body["type"], "reduce");
+        assert_eq!(red_body["amt"], "12.5");
     }
 }

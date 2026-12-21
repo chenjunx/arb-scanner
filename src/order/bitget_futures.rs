@@ -13,7 +13,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use crate::exchange_info::bitget::{BITGET_USDT_FUTURES, bitget_symbol, opt_decimal, parse_bitget_data};
-use crate::accounting::FundingIncomeRecord;
+use crate::accounting::{FundingIncomeRecord, PerpAccountBalance, PerpPositionDetail};
 use crate::market_data::now_ms;
 use crate::net::connect_tcp;
 use crate::order_manager::OrderManager;
@@ -170,6 +170,61 @@ impl BitgetFuturesOrderProvider {
             }
         }
         anyhow::bail!("bitget funding bills for {native} exceed {FUNDING_MAX_PAGES} pages, refusing partial result")
+    }
+
+    /// `GET /api/v2/mix/account/accounts?productType=USDT-FUTURES`：读取 USDT 账户余额与总净值快照。
+    pub(crate) async fn account_balance(&self) -> anyhow::Result<PerpAccountBalance> {
+        let query = [("productType", BITGET_USDT_FUTURES)];
+        let text = self.signed_request(reqwest::Method::GET, "/api/v2/mix/account/accounts", &query, None).await?;
+        parse_account_balance(&text)
+    }
+
+    /// `GET /api/v2/mix/position/all-position?productType=USDT-FUTURES&marginCoin=USDT`：批量读取当前活跃持仓详情。
+    pub(crate) async fn position_details(&self) -> anyhow::Result<Vec<PerpPositionDetail>> {
+        let query = [("productType", BITGET_USDT_FUTURES), ("marginCoin", MARGIN_COIN)];
+        let text = self
+            .signed_request(reqwest::Method::GET, "/api/v2/mix/position/all-position", &query, None)
+            .await?;
+        parse_position_details(&text)
+    }
+
+    /// `GET /api/v2/mix/account/account`：只读核验单向持仓（`one_way_mode`）且未开启联合保证金（`assetMode != union`）。
+    pub(crate) async fn verify_one_way_account_mode(&self) -> anyhow::Result<()> {
+        let query = [("symbol", "BTCUSDT"), ("productType", BITGET_USDT_FUTURES), ("marginCoin", MARGIN_COIN)];
+        let text = self.signed_request(reqwest::Method::GET, "/api/v2/mix/account/account", &query, None).await?;
+        ensure_one_way_mode(&text)
+    }
+
+    /// 单合约设逐仓（`POST /api/v2/mix/account/set-margin-mode`）并设表观杠杆（`POST /api/v2/mix/account/set-leverage`）。
+    pub(crate) async fn prepare_isolated_symbol(&self, symbol: &Symbol, leverage: u32) -> anyhow::Result<()> {
+        let (mode_body, lev_body) = build_prepare_isolated_bodies(symbol, leverage)?;
+        let mode_text = self
+            .signed_request(reqwest::Method::POST, "/api/v2/mix/account/set-margin-mode", &[], Some(mode_body))
+            .await?;
+        parse_bitget_data::<serde_json::Value>(&mode_text, "set-margin-mode")?;
+
+        let lev_text = self
+            .signed_request(reqwest::Method::POST, "/api/v2/mix/account/set-leverage", &[], Some(lev_body))
+            .await?;
+        parse_bitget_data::<serde_json::Value>(&lev_text, "set-leverage").map(|_| ())
+    }
+
+    /// `POST /api/v2/mix/account/set-margin`：先读取当前合约活跃持仓的 `holdSide`（`long`/`short`），再追补/减少逐仓保证金。
+    pub(crate) async fn adjust_isolated_margin(&self, symbol: &Symbol, amount_usdt: Decimal) -> anyhow::Result<()> {
+        if amount_usdt.is_zero() {
+            anyhow::bail!("bitget futures isolated margin adjustment amount must be non-zero");
+        }
+        let native = bitget_symbol(symbol);
+        let query = [("symbol", native.as_str()), ("productType", BITGET_USDT_FUTURES), ("marginCoin", MARGIN_COIN)];
+        let pos_text = self
+            .signed_request(reqwest::Method::GET, "/api/v2/mix/position/single-position", &query, None)
+            .await?;
+        let hold_side = resolve_active_hold_side(&pos_text, symbol)?;
+        let body = build_set_margin_body(symbol, &hold_side, amount_usdt)?;
+        let text = self
+            .signed_request(reqwest::Method::POST, "/api/v2/mix/account/set-margin", &[], Some(body))
+            .await?;
+        parse_bitget_data::<serde_json::Value>(&text, "set-margin").map(|_| ())
     }
 }
 
@@ -485,6 +540,8 @@ fn parse_funding_bills(text: &str, symbol: &Symbol) -> anyhow::Result<(Vec<Fundi
 struct AccountEntry {
     #[serde(default)]
     pos_mode: String,
+    #[serde(default)]
+    asset_mode: String,
 }
 
 fn ensure_one_way_mode(text: &str) -> anyhow::Result<()> {
@@ -492,7 +549,173 @@ fn ensure_one_way_mode(text: &str) -> anyhow::Result<()> {
     if account.pos_mode != "one_way_mode" {
         anyhow::bail!("bitget 账户持仓模式是 '{}'，需要先在交易所改成单向持仓(one_way_mode)", account.pos_mode);
     }
+    if account.asset_mode.eq_ignore_ascii_case("union") {
+        anyhow::bail!("bitget 账户开启了联合保证金模式(assetMode=union)，需要先在交易所改成单币种保证金(single)");
+    }
     Ok(())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BitgetAccountAsset {
+    #[serde(default)]
+    margin_coin: String,
+    #[serde(default)]
+    available: String,
+    #[serde(default)]
+    isolated_max_available: String,
+    #[serde(default)]
+    account_equity: String,
+    #[serde(default)]
+    usdt_equity: String,
+    #[serde(rename = "unrealizedPL", alias = "unrealizedPl", default)]
+    unrealized_pl: String,
+    #[serde(default)]
+    asset_mode: String,
+}
+
+fn parse_account_balance(text: &str) -> anyhow::Result<PerpAccountBalance> {
+    let list: Vec<BitgetAccountAsset> = parse_bitget_data(text, "accounts")?;
+    let Some(a) = list.into_iter().find(|x| x.margin_coin.eq_ignore_ascii_case("USDT")) else {
+        return Ok(PerpAccountBalance {
+            wallet_balance_usdt: Decimal::ZERO,
+            unrealized_pnl_usdt: Decimal::ZERO,
+            total_equity_usdt: Decimal::ZERO,
+            available_usdt: Decimal::ZERO,
+        });
+    };
+    if a.asset_mode.eq_ignore_ascii_case("union") {
+        warn!("bitget accounts response shows assetMode=union (multi-asset margin)");
+    }
+    let upnl = opt_decimal(&a.unrealized_pl).unwrap_or(Decimal::ZERO);
+    let equity = opt_decimal(&a.account_equity)
+        .or_else(|| opt_decimal(&a.usdt_equity))
+        .unwrap_or(Decimal::ZERO);
+    let wallet = equity - upnl;
+    let avail = opt_decimal(&a.available)
+        .or_else(|| opt_decimal(&a.isolated_max_available))
+        .unwrap_or(Decimal::ZERO);
+    Ok(PerpAccountBalance {
+        wallet_balance_usdt: wallet.normalize(),
+        unrealized_pnl_usdt: upnl.normalize(),
+        total_equity_usdt: equity.normalize(),
+        available_usdt: avail.normalize(),
+    })
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BitgetPositionDetailEntry {
+    #[serde(default)]
+    symbol: String,
+    #[serde(default)]
+    hold_side: String,
+    #[serde(default)]
+    margin_mode: String,
+    #[serde(default)]
+    total: String,
+    #[serde(default)]
+    open_price_avg: String,
+    #[serde(default)]
+    mark_price: String,
+    #[serde(rename = "unrealizedPL", alias = "unrealizedPl", default)]
+    unrealized_pl: String,
+    #[serde(default)]
+    leverage: String,
+    #[serde(default)]
+    margin_size: String,
+    #[serde(default)]
+    liquidation_price: String,
+    #[serde(default)]
+    margin_ratio: String,
+}
+
+fn parse_position_details(text: &str) -> anyhow::Result<Vec<PerpPositionDetail>> {
+    let entries: Vec<BitgetPositionDetailEntry> = parse_bitget_data(text, "all-position")?;
+    let mut out = Vec::new();
+    for e in entries {
+        let total = opt_decimal(&e.total).unwrap_or(Decimal::ZERO).abs();
+        if total.is_zero() {
+            continue;
+        }
+        let Some(symbol) = parse_inst_id(&e.symbol) else {
+            continue;
+        };
+        let net_qty = if e.hold_side.eq_ignore_ascii_case("short") {
+            -total
+        } else {
+            total
+        };
+        let margin_mode = if e.margin_mode.eq_ignore_ascii_case("isolated") {
+            MarginMode::Isolated
+        } else {
+            MarginMode::Cross
+        };
+        out.push(PerpPositionDetail {
+            symbol,
+            net_qty: net_qty.normalize(),
+            entry_price: opt_decimal(&e.open_price_avg).unwrap_or(Decimal::ZERO).normalize(),
+            mark_price: opt_decimal(&e.mark_price).unwrap_or(Decimal::ZERO).normalize(),
+            unrealized_pnl_usdt: opt_decimal(&e.unrealized_pl).unwrap_or(Decimal::ZERO).normalize(),
+            margin_mode,
+            leverage: opt_decimal(&e.leverage).filter(|v| *v > Decimal::ZERO).map(|v| v.normalize()),
+            isolated_margin_usdt: (margin_mode == MarginMode::Isolated)
+                .then(|| opt_decimal(&e.margin_size))
+                .flatten()
+                .map(|v| v.normalize()),
+            liquidation_price: opt_decimal(&e.liquidation_price)
+                .filter(|v| *v > Decimal::ZERO)
+                .map(|v| v.normalize()),
+            margin_ratio: opt_decimal(&e.margin_ratio)
+                .filter(|v| *v >= Decimal::ZERO)
+                .map(|v| v.round_dp(8)),
+        });
+    }
+    Ok(out)
+}
+
+fn resolve_active_hold_side(text: &str, symbol: &Symbol) -> anyhow::Result<String> {
+    let positions: Vec<PositionEntry> = parse_bitget_data(text, "single-position")?;
+    for p in positions {
+        let total = opt_decimal(&p.total).unwrap_or(Decimal::ZERO).abs();
+        if total > Decimal::ZERO && (p.hold_side == "long" || p.hold_side == "short") {
+            return Ok(p.hold_side);
+        }
+    }
+    anyhow::bail!("bitget futures: no active position on {symbol} to adjust isolated margin")
+}
+
+fn build_prepare_isolated_bodies(symbol: &Symbol, leverage: u32) -> anyhow::Result<(serde_json::Value, serde_json::Value)> {
+    if leverage == 0 {
+        anyhow::bail!("bitget leverage must be >= 1, got 0");
+    }
+    let native = bitget_symbol(symbol);
+    let mode_body = serde_json::json!({
+        "symbol": native,
+        "productType": BITGET_USDT_FUTURES,
+        "marginCoin": MARGIN_COIN,
+        "marginMode": "isolated",
+    });
+    let lev_body = serde_json::json!({
+        "symbol": native,
+        "productType": BITGET_USDT_FUTURES,
+        "marginCoin": MARGIN_COIN,
+        "leverage": leverage.to_string(),
+    });
+    Ok((mode_body, lev_body))
+}
+
+fn build_set_margin_body(symbol: &Symbol, hold_side: &str, amount_usdt: Decimal) -> anyhow::Result<serde_json::Value> {
+    if amount_usdt.is_zero() {
+        anyhow::bail!("bitget isolated margin adjustment amount must be non-zero");
+    }
+    Ok(serde_json::json!({
+        "symbol": bitget_symbol(symbol),
+        "productType": BITGET_USDT_FUTURES,
+        "marginCoin": MARGIN_COIN,
+        "holdSide": hold_side,
+        "amount": amount_usdt.normalize().to_string(),
+    }))
 }
 
 fn parse_positions(text: &str) -> anyhow::Result<Decimal> {
@@ -971,5 +1194,46 @@ mod tests {
         assert_eq!(msg["args"][0]["timestamp"], "1538054050");
         assert_eq!(msg["args"][0]["sign"], bitget_sign("s", "1538054050GET/user/verify"));
         assert_eq!(BitgetFuturesPrivateOrderStream::subscribe_message()["args"][0]["instId"], "default");
+    }
+
+    #[test]
+    fn parses_bitget_balance_positions_and_margin_bodies() {
+        let union_acct = r#"{"code":"00000","msg":"success","data":{"marginCoin":"USDT","posMode":"one_way_mode","assetMode":"union"}}"#;
+        assert!(ensure_one_way_mode(union_acct).unwrap_err().to_string().contains("union"));
+
+        let bal_json = r#"{"code":"00000","msg":"success","data":[
+            {"marginCoin":"USDT","available":"750.5","accountEquity":"980.0","unrealizedPL":"-20.0","assetMode":"single"}
+        ]}"#;
+        let bal = parse_account_balance(bal_json).unwrap();
+        assert_eq!(bal.wallet_balance_usdt, "1000".parse().unwrap());
+        assert_eq!(bal.unrealized_pnl_usdt, "-20".parse().unwrap());
+        assert_eq!(bal.total_equity_usdt, "980".parse().unwrap());
+        assert_eq!(bal.available_usdt, "750.5".parse().unwrap());
+
+        let pos_json = r#"{"code":"00000","msg":"success","data":[
+            {"symbol":"1000BONKUSDT","holdSide":"short","marginMode":"isolated","total":"500","openPriceAvg":"0.02",
+             "markPrice":"0.022","unrealizedPL":"-1.0","leverage":"2","marginSize":"5.0","liquidationPrice":"0.029","marginRatio":"0.0625"}
+        ]}"#;
+        let list = parse_position_details(pos_json).unwrap();
+        assert_eq!(list.len(), 1);
+        let p = &list[0];
+        assert_eq!(p.symbol, Symbol::new("1000BONK", "USDT"));
+        assert_eq!(p.net_qty, Decimal::from(-500));
+        assert_eq!(p.unrealized_pnl_usdt, Decimal::from(-1));
+        assert_eq!(p.margin_mode, MarginMode::Isolated);
+        assert_eq!(p.leverage, Some(Decimal::TWO));
+        assert_eq!(p.isolated_margin_usdt, Some(Decimal::from(5)));
+        assert_eq!(p.liquidation_price, Some("0.029".parse().unwrap()));
+        assert_eq!(p.margin_ratio, Some("0.0625".parse().unwrap()));
+
+        let hold = resolve_active_hold_side(pos_json, &Symbol::new("1000BONK", "USDT")).unwrap();
+        assert_eq!(hold, "short");
+        let margin_body = build_set_margin_body(&Symbol::new("1000BONK", "USDT"), &hold, "5.00".parse().unwrap()).unwrap();
+        assert_eq!(margin_body["holdSide"], "short");
+        assert_eq!(margin_body["amount"], "5");
+
+        let (mode_b, lev_b) = build_prepare_isolated_bodies(&Symbol::new("1000BONK", "USDT"), 2).unwrap();
+        assert_eq!(mode_b["marginMode"], "isolated");
+        assert_eq!(lev_b["leverage"], "2");
     }
 }
