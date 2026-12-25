@@ -60,9 +60,11 @@ def test_market_order_roundtrip_and_contract_spec() -> None:
             with pytest.raises(TypeError, match="float is rejected"):
                 ctx.submit_market_order(venue, symbol, "buy", base_qty=5.0)  # type: ignore[arg-type]
 
-            # 运行期禁止再调 subscribe_*
-            with pytest.raises(RuntimeError, match="Strategy.init"):
-                ctx.subscribe_quote(venue, symbol)
+            # 运行期可随时动态增删订阅；未配置 venue 则立即拒绝
+            ctx.subscribe_quote(venue, symbol)
+            checks["runtime_sub_books"] = ctx.subscribed_order_books(venue)
+            with pytest.raises(ValueError, match="not configured in Runner"):
+                ctx.subscribe_order_book("gate", "PEPE/USDT")
 
             cid = ctx.submit_market_order(venue, symbol, "buy", base_qty=Decimal("5"), group_id="g1")
             checks["submitted_cid"] = cid
@@ -105,6 +107,7 @@ def test_market_order_roundtrip_and_contract_spec() -> None:
     assert checks["rounded_price"] == "0.0123"
     assert checks["klines_len"] == 5
     assert checks["vwap_buy"] is not None
+    assert checks["runtime_sub_books"] == [("binance_futures", "1000PEPE/USDT")]
     assert checks["order_strategy_id"] == "pytest_two_leg"
     assert checks["order_status"] == "filled"
     assert checks["local_pos"] == "5"
@@ -573,5 +576,129 @@ def test_status_live_perp_accounts_report_formats_balances_and_modes() -> None:
     # 无环境变量时应优雅跳过而不报错
     skip_report = format_live_perp_accounts_report(StrategyConfig(), environ={})
     assert "0 通过 | 4 未配Key跳过 | 0 需关注" in skip_report
+
+
+def test_step5_dynamic_order_book_subscriptions_cache_and_stale_rest_fallback() -> None:
+    checks: dict[str, object] = {}
+    seen_after_unsub: list[str] = []
+
+    class Step5DynamicWsStrategy:
+        name = "pytest_step5_dynamic_ws"
+
+        def __init__(self) -> None:
+            self.phase = 0
+            self.seen_symbols: set[str] = set()
+            self.pepe_unsubscribed = False
+            self.doge_after_pepe_unsub = 0
+
+        def init(self, ctx: arb.StrategyContext) -> None:
+            # 启动零订阅（模拟全市场扫描器启动态）
+            checks["init_subs"] = ctx.subscribed_order_books()
+
+        def on_order_book(self, _ctx: arb.StrategyContext, venue: str, symbol: str, _book: arb.PyOrderBook) -> None:
+            if venue == "binance_futures":
+                self.seen_symbols.add(symbol)
+                if self.pepe_unsubscribed:
+                    if symbol == "1000PEPE/USDT":
+                        seen_after_unsub.append(symbol)
+                    elif symbol == "DOGE/USDT":
+                        self.doge_after_pepe_unsub += 1
+
+        def on_timer(self, ctx: arb.StrategyContext, _now_ms: int) -> None:
+            if self.phase == 0:
+                self.phase = 1
+                ctx.subscribe_order_books("binance", ["1000PEPEUSDT", "DOGEUSDT"])
+                checks["active_subs_after_add"] = ctx.subscribed_order_books("binance")
+            elif self.phase == 1 and {"1000PEPE/USDT", "DOGE/USDT"}.issubset(self.seen_symbols):
+                pepe_book = ctx.latest_order_book("binance", "1000PEPE/USDT")
+                pepe_age = ctx.order_book_age_ms("binance", "1000PEPE/USDT")
+                assert pepe_book is not None
+                assert pepe_age is not None and pepe_age <= 5000
+                checks["live_ws_pepe_levels"] = pepe_book.bid_depth
+
+                # 在线退订 1000PEPE/USDT：缓存与鲜活度应立即清空，且后续不再收到该币回调
+                self.pepe_unsubscribed = True
+                ctx.unsubscribe_order_book("binance", "1000PEPE/USDT")
+                checks["pepe_book_after_unsub"] = ctx.latest_order_book("binance", "1000PEPE/USDT")
+                checks["pepe_age_after_unsub"] = ctx.order_book_age_ms("binance", "1000PEPE/USDT")
+                checks["subs_after_pepe_unsub"] = ctx.subscribed_order_books("binance")
+                ctx.subscribe_order_book("okx", "PEPE-USDT-SWAP")
+                self.phase = 2
+            elif self.phase == 2 and self.doge_after_pepe_unsub >= 2:
+                # 注入鲜活 WS 盘口帧，下一拍 on_timer 验证“WS 鲜活优先”
+                self.phase = 3
+                ctx.publish_mock_order_book(
+                    "okx",
+                    "PEPE/USDT",
+                    bids=[(Decimal("0.0121"), Decimal("100"))],
+                    asks=[(Decimal("0.0122"), Decimal("100"))],
+                    ts_ms=ctx.now_ms(),
+                )
+            elif self.phase == 3:
+                fresh_age = ctx.order_book_age_ms("okx", "PEPE/USDT")
+                fresh_book = (
+                    ctx.latest_order_book("okx", "PEPE/USDT")
+                    if (fresh_age is not None and fresh_age <= 5000)
+                    else None
+                )
+                if fresh_book is None:
+                    return
+                checks["fresh_pick_bid"] = fresh_book.best_bid_str
+
+                # 注入 6 秒前的陈旧帧模拟单合约 WS 断流 > 5s，下一拍验证无感回退 REST 快照(0.0199)
+                self.phase = 4
+                ctx.publish_mock_order_book(
+                    "okx",
+                    "PEPE/USDT",
+                    bids=[(Decimal("0.0111"), Decimal("100"))],
+                    asks=[(Decimal("0.0122"), Decimal("100"))],
+                    ts_ms=ctx.now_ms() - 6000,
+                )
+            elif self.phase == 4:
+                stale_age = ctx.order_book_age_ms("okx", "PEPE/USDT")
+                if stale_age is None or stale_age <= 5000:
+                    return
+                checks["stale_age_ms"] = stale_age
+                selected_book = (
+                    ctx.latest_order_book("okx", "PEPE/USDT")
+                    if (stale_age is not None and stale_age <= 5000)
+                    else None
+                )
+                if selected_book is None:
+                    selected_book = ctx.fetch_order_book("okx", "PEPE/USDT", limit=20)
+                checks["fallback_pick_bid"] = selected_book.best_bid_str
+
+                ctx.unsubscribe_order_books("binance", ["DOGE/USDT"])
+                ctx.unsubscribe_order_book("okx", "PEPE/USDT")
+                checks["final_subs"] = ctx.subscribed_order_books()
+                self.phase = 5
+                ctx.request_stop()
+
+    b_cfg = arb.MockVenueConfig("binance", symbols=[], initial_mid="0.0150", volatility=0.0, tick_interval_ms=20)
+    o_cfg = arb.MockVenueConfig("okx", symbols=[], initial_mid="0.0150", tick_interval_ms=0)
+    o_cfg.set_order_book(
+        "PEPE/USDT",
+        bids=[(Decimal("0.0199"), Decimal("500"))],
+        asks=[(Decimal("0.0201"), Decimal("500"))],
+    )
+
+    runner = arb.MockRunner(venues=[b_cfg, o_cfg], timer_interval_ms=25, max_runtime_ms=3000)
+    runner.run(Step5DynamicWsStrategy())
+
+    assert checks["init_subs"] == []
+    assert checks["active_subs_after_add"] == [
+        ("binance_futures", "1000PEPE/USDT"),
+        ("binance_futures", "DOGE/USDT"),
+    ]
+    assert checks["live_ws_pepe_levels"] == 3
+    assert checks["pepe_book_after_unsub"] is None
+    assert checks["pepe_age_after_unsub"] is None
+    assert checks["subs_after_pepe_unsub"] == [("binance_futures", "DOGE/USDT")]
+    assert seen_after_unsub == []
+    assert checks["fresh_pick_bid"] == ("0.0121", "100")
+    assert isinstance(checks["stale_age_ms"], int) and checks["stale_age_ms"] >= 5900
+    assert checks["fallback_pick_bid"] == ("0.0199", "500")
+    assert checks["final_subs"] == []
+
 
 

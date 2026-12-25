@@ -13,7 +13,6 @@ use std::collections::HashMap;
 use async_trait::async_trait;
 use futures_util::stream::{self, StreamExt};
 
-use crate::market_data::orderbook::OrderBookLevels;
 use crate::types::{Symbol, Venue};
 use types::{
     FundingRateRecord, MarketPrecision, PerpContractSpec, PerpMarketSnapshot, PredictedFundingRate, TradingFee,
@@ -111,27 +110,7 @@ pub trait FundingRateProvider: Send + Sync {
 /// [`FundingRateProvider::recent_funding_rates_batch`] 的并发度。
 pub const FUNDING_HISTORY_BATCH_CONCURRENCY: usize = 8;
 
-/// 读取 HTTP 响应文本，自动透明解压 `Content-Encoding: gzip`（复用工程已有的 `flate2`，
-/// 将各交易所全量合约/行情大 JSON 体积压缩 10x+，避免经本地代理拉取大包超时）。
-pub(crate) async fn read_http_text(resp: reqwest::Response) -> anyhow::Result<String> {
-    let is_gzip = resp
-        .headers()
-        .get(reqwest::header::CONTENT_ENCODING)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|enc| enc.eq_ignore_ascii_case("gzip") || enc.eq_ignore_ascii_case("x-gzip"));
-    let bytes = resp.bytes().await?;
-    if is_gzip {
-        use std::io::Read as _;
-        let mut decoder = flate2::read::GzDecoder::new(&bytes[..]);
-        let mut out = String::new();
-        decoder.read_to_string(&mut out)?;
-        Ok(out)
-    } else {
-        Ok(String::from_utf8_lossy(&bytes).into_owned())
-    }
-}
-
-/// USDT 本位永续合约的公开批量市场快照与按需 REST 多档盘口查询。
+/// USDT 本位永续合约的公开批量市场快照查询。
 /// 与 [`FundingRateProvider`] 一样独立成 trait，避免让只有现货的交易所实现永续接口。
 #[async_trait]
 pub trait PerpMarketProvider: Send + Sync {
@@ -140,7 +119,4 @@ pub trait PerpMarketProvider: Send + Sync {
     /// 一次性拉取该交易所全部 USDT 永续合约的公开市场快照（标记价、指数价、24h 成交额、
     /// 最小下单额、精度、面值规格与默认费率）。
     async fn perpetual_market_snapshots(&self) -> anyhow::Result<Vec<PerpMarketSnapshot>>;
-
-    /// 按需拉取单个 USDT 永续合约的 REST 多档订单簿快照（`bids` 降序、`asks` 升序，每侧最多 `limit` 档）。
-    async fn fetch_perp_order_book(&self, symbol: &Symbol, limit: usize) -> anyhow::Result<OrderBookLevels>;
 }

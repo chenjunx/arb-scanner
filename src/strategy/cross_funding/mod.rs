@@ -51,7 +51,7 @@ use crate::exchange_info::{ExchangeInfoProvider, PrecisionCache};
 use crate::market_data::orderbook::{
     ORDER_BOOK_LOG_DEPTH, ORDER_BOOK_LOG_INTERVAL_MS, OrderBookLevels, OrderBookLogThrottle, describe_order_book,
 };
-use crate::market_data::{HOUR_MS, KlineInterval, KlineProvider, now_ms};
+use crate::market_data::{HOUR_MS, KlineInterval, MarketDataProvider, now_ms};
 use crate::order::OrderProvider;
 use crate::order::types::{OrderAmount, OrderSide, OrderStatus};
 use crate::order_manager::OrderManager;
@@ -418,7 +418,7 @@ pub fn parse_pairs_csv(text: &str) -> anyhow::Result<Vec<PairRow>> {
 #[derive(Clone)]
 pub struct VenueClients {
     pub exchange_info: Arc<dyn ExchangeInfoProvider>,
-    pub klines: Arc<dyn KlineProvider>,
+    pub market_data: Arc<dyn MarketDataProvider>,
     pub orders: Arc<dyn OrderProvider>,
 }
 
@@ -1050,8 +1050,8 @@ impl CrossFundingStrategy {
         let end_ms = (now_ms() / HOUR_MS - 1) * HOUR_MS;
         let start_ms = end_ms - (HISTORY_HOURS - 1) * HOUR_MS;
         let (long_klines, short_klines) = tokio::try_join!(
-            long_clients.klines.klines_range(&row.long.symbol, KlineInterval::H1, start_ms, end_ms),
-            short_clients.klines.klines_range(&row.short.symbol, KlineInterval::H1, start_ms, end_ms),
+            long_clients.market_data.klines_range(&row.long.symbol, KlineInterval::H1, start_ms, end_ms),
+            short_clients.market_data.klines_range(&row.short.symbol, KlineInterval::H1, start_ms, end_ms),
         )?;
         let series = HourlySpread::from_klines(&long_klines, &short_klines, long_spec.price_unit, short_spec.price_unit)
             .ok_or_else(|| {
@@ -1087,8 +1087,8 @@ impl CrossFundingStrategy {
         }
 
         // 6. 24h 成交额，只打日志
-        let long_volume = long_clients.klines.quote_volume_24h(&row.long.symbol).await;
-        let short_volume = short_clients.klines.quote_volume_24h(&row.short.symbol).await;
+        let long_volume = long_clients.market_data.quote_volume_24h(&row.long.symbol).await;
+        let short_volume = short_clients.market_data.quote_volume_24h(&row.short.symbol).await;
         let fmt_volume = |v: anyhow::Result<Decimal>| match v {
             Ok(v) => format!("{} USDT", v.round_dp(0)),
             Err(err) => format!("查询失败({err:#})"),
@@ -1141,7 +1141,7 @@ impl CrossFundingStrategy {
     /// 精度不合法时给提示用的 USDT 估值：拿多腿最近一根小时 K 线收盘价估算，失败返回 None。
     async fn approx_usdt(&self, leg: &LegSpec, spec: &PerpContractSpec, coins: Decimal) -> Option<Decimal> {
         let clients = self.clients.get(&leg.venue())?;
-        let klines = clients.klines.klines(&leg.symbol, KlineInterval::H1, 1).await.ok()?;
+        let klines = clients.market_data.klines(&leg.symbol, KlineInterval::H1, 1).await.ok()?;
         Some(per_coin(klines.last()?.close, spec) * coins)
     }
 

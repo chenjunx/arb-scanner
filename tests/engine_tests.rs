@@ -6,11 +6,12 @@ use rust_decimal::Decimal;
 
 use arb_scanner::engine::ArbitrageEngine;
 use arb_scanner::market_data::link_health::LinkHealthMonitor;
+use arb_scanner::market_data::orderbook::OrderBookLevels;
 use arb_scanner::order_manager::types::{OrderEvent, OrderId};
 use arb_scanner::strategy::cross_exchange::CrossExchangeStrategy;
-use arb_scanner::strategy::{FeeSchedule, Strategy, StrategySubscriber};
+use arb_scanner::strategy::{DynamicSubscriber, FeeSchedule, Strategy, StrategySubscriber};
 use arb_scanner::topic::{Topic, TopicBus};
-use arb_scanner::types::{Quote, Symbol, Venue};
+use arb_scanner::types::{Quote, Symbol, Venue, VenueSubscription};
 
 fn quote(bid: &str, ask: &str, ts_ms: u64) -> Quote {
     Quote {
@@ -241,4 +242,125 @@ async fn engine_run_returns_error_when_strategy_init_fails() {
     assert!(format!("{err:#}").contains("init_probe"));
     assert!(format!("{err:#}").contains("boom"));
     assert!(calls.lock().unwrap().is_empty());
+}
+
+fn sample_book(price: u64) -> OrderBookLevels {
+    OrderBookLevels {
+        bids: Arc::new(vec![(Decimal::from(price), Decimal::TEN)]),
+        asks: Arc::new(vec![(Decimal::from(price + 1), Decimal::TEN)]),
+        ts_ms: 1,
+    }
+}
+
+struct DynamicOrderBookProbe {
+    name: &'static str,
+    bus: Arc<TopicBus>,
+    initial_book: Option<(Venue, Symbol)>,
+    dyn_handle: Arc<std::sync::Mutex<Option<DynamicSubscriber>>>,
+    seen_books: Arc<std::sync::Mutex<Vec<Symbol>>>,
+}
+
+#[async_trait::async_trait]
+impl Strategy for DynamicOrderBookProbe {
+    fn name(&self) -> &str {
+        self.name
+    }
+    fn bus(&self) -> &Arc<TopicBus> {
+        &self.bus
+    }
+    async fn init(&self, subscriber: &mut StrategySubscriber) -> anyhow::Result<()> {
+        if let Some((venue, sym)) = &self.initial_book {
+            subscriber.subscribe_order_book(Topic::order_book(venue.clone(), sym.clone()));
+        }
+        *self.dyn_handle.lock().unwrap() = Some(subscriber.dynamic_handle());
+        Ok(())
+    }
+    fn on_quote(&self, _topic: &Topic, _quote: &Quote) {}
+    fn on_order_book(&self, topic: &Topic, _book: &OrderBookLevels) {
+        if let Topic::OrderBook { symbol, .. } = topic {
+            self.seen_books.lock().unwrap().push(symbol.clone());
+        }
+    }
+}
+
+#[tokio::test]
+async fn engine_supports_runtime_dynamic_subscribe_unsubscribe_and_multi_strategy_sharing() {
+    use futures_util::StreamExt;
+    use std::collections::BTreeSet;
+
+    let bus = Arc::new(TopicBus::new());
+    let venue = Venue::new("binance_futures");
+    let pepe = Symbol::new("1000PEPE", "USDT");
+    let doge = Symbol::new("DOGE", "USDT");
+
+    let mut venue_subs = bus.subscribe::<VenueSubscription>(Topic::venue_subscription(venue.clone()));
+
+    // 策略 A：启动静态订阅 PEPE；策略 B：启动零订阅，运行期动态订阅 PEPE + DOGE 再退订
+    let a_seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let b_seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let b_dyn = Arc::new(std::sync::Mutex::new(None));
+
+    let strategies: Vec<Box<dyn Strategy>> = vec![
+        Box::new(DynamicOrderBookProbe {
+            name: "static_holder",
+            bus: bus.clone(),
+            initial_book: Some((venue.clone(), pepe.clone())),
+            dyn_handle: Arc::new(std::sync::Mutex::new(None)),
+            seen_books: a_seen.clone(),
+        }),
+        Box::new(DynamicOrderBookProbe {
+            name: "dynamic_scanner",
+            bus: bus.clone(),
+            initial_book: None,
+            dyn_handle: b_dyn.clone(),
+            seen_books: b_seen.clone(),
+        }),
+    ];
+
+    let handle = tokio::spawn(ArbitrageEngine::new(strategies).run(bus.clone()));
+
+    // 等待 init 完成并收到策略 A 触发的初始生效集 {PEPE}
+    let (_, sub_1) = tokio::time::timeout(Duration::from_secs(1), venue_subs.next())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(*sub_1.symbols, BTreeSet::from([pepe.clone()]));
+
+    let dyn_b = b_dyn.lock().unwrap().clone().expect("dynamic_handle initialized");
+
+    // 1) 运行期策略 B 动态批量订阅 PEPE + DOGE，紧接着立刻发布盘口（零丢包）
+    dyn_b.subscribe_order_books(&venue, &[pepe.clone(), doge.clone()]);
+    bus.publish(Topic::order_book(venue.clone(), pepe.clone()), sample_book(10));
+    bus.publish(Topic::order_book(venue.clone(), doge.clone()), sample_book(20));
+
+    let (_, sub_2) = tokio::time::timeout(Duration::from_secs(1), venue_subs.next())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(*sub_2.symbols, BTreeSet::from([pepe.clone(), doge.clone()]));
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(*a_seen.lock().unwrap(), vec![pepe.clone()]);
+    assert_eq!(b_seen.lock().unwrap().len(), 2);
+
+    // 2) 策略 B 退订 PEPE：策略 B 不再收 PEPE 回调，但因策略 A 仍持有 PEPE，策略 A 继续接收且全局订阅集保留 PEPE
+    dyn_b.unsubscribe_order_book(&venue, &pepe);
+    bus.publish(Topic::order_book(venue.clone(), pepe.clone()), sample_book(11));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(*a_seen.lock().unwrap(), vec![pepe.clone(), pepe.clone()]);
+    assert_eq!(
+        b_seen.lock().unwrap().iter().filter(|&s| s == &pepe).count(),
+        1,
+        "unsubscribed strategy must receive zero residual callbacks"
+    );
+
+    // 3) 策略 B 退订 DOGE：DOGE 无任何策略需要，全局生效订阅集收缩回 {PEPE}
+    dyn_b.unsubscribe_order_book(&venue, &doge);
+    let (_, sub_3) = tokio::time::timeout(Duration::from_secs(1), venue_subs.next())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(*sub_3.symbols, BTreeSet::from([pepe]));
+
+    handle.abort();
 }

@@ -78,6 +78,36 @@ pub struct OrderBookLevels {
     pub ts_ms: u64,
 }
 
+impl OrderBookLevels {
+    /// 过滤无效档位(`price <= 0` 或 `qty <= 0`)，将买盘按价格降序、卖盘按价格升序排列并截断至 `limit` 档。
+    pub fn from_raw_levels(
+        raw_bids: impl IntoIterator<Item = (Decimal, Decimal)>,
+        raw_asks: impl IntoIterator<Item = (Decimal, Decimal)>,
+        limit: usize,
+        ts_ms: u64,
+    ) -> Self {
+        let mut bids: Vec<(Decimal, Decimal)> = raw_bids
+            .into_iter()
+            .filter(|&(px, qty)| px > Decimal::ZERO && qty > Decimal::ZERO)
+            .collect();
+        bids.sort_by(|a, b| b.0.cmp(&a.0));
+        bids.truncate(limit);
+
+        let mut asks: Vec<(Decimal, Decimal)> = raw_asks
+            .into_iter()
+            .filter(|&(px, qty)| px > Decimal::ZERO && qty > Decimal::ZERO)
+            .collect();
+        asks.sort_by(|a, b| a.0.cmp(&b.0));
+        asks.truncate(limit);
+
+        Self {
+            bids: Arc::new(bids),
+            asks: Arc::new(asks),
+            ts_ms,
+        }
+    }
+}
+
 /// 单个 symbol 的本地订单簿：按价格维护 price -> qty，由各交易所的 WS 任务在收到
 /// 快照/增量帧后调用 `apply_bid`/`apply_ask` 合并，再用 `snapshot` 导出成
 /// [`OrderBookLevels`] 发布到 bus。纯内存结构，不碰网络，方便脱离真实连接单测。

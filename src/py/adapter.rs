@@ -6,10 +6,11 @@
 //!   一律直接调用 `Strategy` trait 的默认方法（`submit_order` / `submit_limit_ioc_order` /
 //!   `submit_limit_order` / `cancel_order` / `submit_transfer` / `publish_report_snapshot`）。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use log::error;
@@ -20,7 +21,8 @@ use tokio::sync::OnceCell;
 
 use crate::accounting::{FundingFeeProvider, PerpAccountProvider};
 use crate::exchange_info::{ExchangeInfoProvider, FundingRateProvider, PerpMarketProvider, PrecisionCache};
-use crate::market_data::KlineProvider;
+use crate::market_data::MarketDataProvider;
+use crate::market_data::cache::MarketDataCache;
 use crate::market_data::link_health::LinkHealthMonitor;
 use crate::market_data::orderbook::OrderBookLevels;
 use crate::order::OrderProvider;
@@ -28,7 +30,7 @@ use crate::order::types::OrderAmount;
 use crate::order_manager::OrderManager;
 use crate::order_manager::types::{OrderEvent, OrderId};
 use crate::position::PositionManager;
-use crate::strategy::{Strategy, StrategySubscriber};
+use crate::strategy::{DynamicSubscriber, Strategy, StrategySubscriber};
 use crate::topic::{Topic, TopicBus};
 use crate::types::{Quote, Symbol, Venue};
 
@@ -47,7 +49,7 @@ pub struct VenueServices {
     pub exchange_info: Option<Arc<dyn ExchangeInfoProvider>>,
     pub funding_rates: Option<Arc<dyn FundingRateProvider>>,
     pub perp_market: Option<Arc<dyn PerpMarketProvider>>,
-    pub klines: Option<Arc<dyn KlineProvider>>,
+    pub market_data: Option<Arc<dyn MarketDataProvider>>,
     pub orders: Option<Arc<dyn OrderProvider>>,
     pub perp_account: Option<Arc<dyn PerpAccountProvider>>,
     pub funding_fees: Option<Arc<dyn FundingFeeProvider>>,
@@ -60,14 +62,14 @@ impl VenueServices {
         exchange_info: Option<Arc<dyn ExchangeInfoProvider>>,
         funding_rates: Option<Arc<dyn FundingRateProvider>>,
         perp_market: Option<Arc<dyn PerpMarketProvider>>,
-        klines: Option<Arc<dyn KlineProvider>>,
+        market_data: Option<Arc<dyn MarketDataProvider>>,
         orders: Option<Arc<dyn OrderProvider>>,
     ) -> Self {
         Self {
             exchange_info,
             funding_rates,
             perp_market,
-            klines,
+            market_data,
             orders,
             perp_account: None,
             funding_fees: None,
@@ -104,11 +106,6 @@ impl VenueServices {
             .await?;
         Ok(cache.clone())
     }
-}
-
-enum PendingSub {
-    Quote(Topic),
-    OrderBook(Topic),
 }
 
 #[derive(Clone, Copy)]
@@ -196,6 +193,8 @@ pub struct PyStrategyAdapter {
     pub(crate) callbacks: StrategyCallbacks,
     pub(crate) query_rt: QueryRuntime,
     pub(crate) venues: HashMap<Venue, VenueServices>,
+    pub(crate) market_data_cache: Arc<MarketDataCache>,
+    pub(crate) pinned_symbols: HashSet<(Venue, Symbol)>,
     pub(crate) order_manager: Option<Arc<OrderManager>>,
     pub(crate) position_manager: Option<Arc<PositionManager>>,
     pub(crate) link_health: Option<Arc<LinkHealthMonitor>>,
@@ -203,7 +202,7 @@ pub struct PyStrategyAdapter {
     pub(crate) allow_mock_publish: bool,
     pub(crate) stop_tx: tokio::sync::watch::Sender<bool>,
     init_done: AtomicBool,
-    pending_subs: Mutex<Option<Vec<PendingSub>>>,
+    dynamic_sub: OnceLock<DynamicSubscriber>,
 }
 
 impl PyStrategyAdapter {
@@ -215,6 +214,8 @@ impl PyStrategyAdapter {
         callbacks: StrategyCallbacks,
         query_rt: QueryRuntime,
         venues: HashMap<Venue, VenueServices>,
+        market_data_cache: Arc<MarketDataCache>,
+        pinned_symbols: HashSet<(Venue, Symbol)>,
         order_manager: Option<Arc<OrderManager>>,
         position_manager: Option<Arc<PositionManager>>,
         link_health: Option<Arc<LinkHealthMonitor>>,
@@ -229,6 +230,8 @@ impl PyStrategyAdapter {
             callbacks,
             query_rt,
             venues,
+            market_data_cache,
+            pinned_symbols,
             order_manager,
             position_manager,
             link_health,
@@ -236,12 +239,30 @@ impl PyStrategyAdapter {
             allow_mock_publish,
             stop_tx,
             init_done: AtomicBool::new(false),
-            pending_subs: Mutex::new(None),
+            dynamic_sub: OnceLock::new(),
         })
     }
 
     pub(crate) fn context(self: &Arc<Self>) -> StrategyContext {
         StrategyContext { adapter: self.clone() }
+    }
+
+    pub(crate) fn dynamic_subscriber(&self) -> PyResult<&DynamicSubscriber> {
+        self.dynamic_sub.get().ok_or_else(|| {
+            PyRuntimeError::new_err("DynamicSubscriber is not initialized yet")
+        })
+    }
+
+    /// 判断某 `(venue, symbol)` 当前是否仍在订阅保留集中（启动静态 `pinned` 或策略活跃订阅）。
+    pub(crate) fn is_symbol_retained(&self, venue: &Venue, symbol: &Symbol) -> bool {
+        if self.pinned_symbols.contains(&(venue.clone(), symbol.clone())) {
+            return true;
+        }
+        let Some(dyn_sub) = self.dynamic_sub.get() else {
+            return false;
+        };
+        dyn_sub.is_order_book_active(&Topic::order_book(venue.clone(), symbol.clone()))
+            || dyn_sub.is_quote_active(&Topic::quote(venue.clone(), symbol.clone()))
     }
 
     pub(crate) fn invoke_timer(self: &Arc<Self>, now_ms: u64) {
@@ -268,22 +289,8 @@ impl PyStrategyAdapter {
         });
     }
 
-    fn record_subscription(&self, sub: PendingSub) -> PyResult<()> {
-        let mut guard = self.pending_subs.lock().unwrap();
-        match guard.as_mut() {
-            Some(list) => {
-                list.push(sub);
-                Ok(())
-            }
-            None => Err(PyRuntimeError::new_err(
-                "subscribe_quote / subscribe_order_book can only be called inside Strategy.init(ctx)",
-            )),
-        }
-    }
-
-    async fn invoke_init_with_ctx(self: &Arc<Self>, ctx: StrategyContext) -> anyhow::Result<Vec<PendingSub>> {
-        *self.pending_subs.lock().unwrap() = Some(Vec::new());
-        let call_res = if self.callbacks.has_init {
+    async fn invoke_init_with_ctx(self: &Arc<Self>, ctx: StrategyContext) -> anyhow::Result<()> {
+        if self.callbacks.has_init {
             let adapter = self.clone();
             tokio::task::spawn_blocking(move || {
                 Python::with_gil(|py| {
@@ -296,14 +303,10 @@ impl PyStrategyAdapter {
                 })
             })
             .await
-            .map_err(|e| anyhow::anyhow!("python init task panicked: {e}"))?
-        } else {
-            Ok(())
-        };
-        let subs = self.pending_subs.lock().unwrap().take().unwrap_or_default();
-        call_res?;
+            .map_err(|e| anyhow::anyhow!("python init task panicked: {e}"))??;
+        }
         self.init_done.store(true, Ordering::Release);
-        Ok(subs)
+        Ok(())
     }
 
     fn dispatch_quote(&self, ctx: StrategyContext, topic: &Topic, quote: &Quote) {
@@ -315,6 +318,13 @@ impl PyStrategyAdapter {
         let symbol_str = symbol.to_string();
         let py_quote = PyQuote::from(*quote);
         Python::with_gil(|py| {
+            // `on_timer` 等其他持有 GIL 的线程可能在当前任务等待 GIL 期间执行了退订，
+            // 拿到 GIL 后复核一次，确保 Python 侧 `unsubscribe_quote` 返回后零残留回调。
+            if let Some(dyn_sub) = self.dynamic_sub.get()
+                && !dyn_sub.is_quote_active(topic)
+            {
+                return;
+            }
             if let Err(err) = self
                 .py_strategy
                 .bind(py)
@@ -334,6 +344,12 @@ impl PyStrategyAdapter {
         let symbol_str = symbol.to_string();
         let py_book = PyOrderBook::from(book.clone());
         Python::with_gil(|py| {
+            // 同上：拿到 GIL 后再次确认仍处于活跃订阅态，消除等待 GIL 窗口期的退订竞态。
+            if let Some(dyn_sub) = self.dynamic_sub.get()
+                && !dyn_sub.is_order_book_active(topic)
+            {
+                return;
+            }
             if let Err(err) =
                 self.py_strategy
                     .bind(py)
@@ -371,14 +387,8 @@ impl Strategy for Arc<PyStrategyAdapter> {
     }
 
     async fn init(&self, subscriber: &mut StrategySubscriber) -> anyhow::Result<()> {
-        let subs = self.invoke_init_with_ctx(self.context()).await?;
-        for sub in subs {
-            match sub {
-                PendingSub::Quote(topic) => subscriber.subscribe_quote(topic),
-                PendingSub::OrderBook(topic) => subscriber.subscribe_order_book(topic),
-            }
-        }
-        Ok(())
+        let _ = self.dynamic_sub.set(subscriber.dynamic_handle());
+        self.invoke_init_with_ctx(self.context()).await
     }
 
     fn on_quote(&self, topic: &Topic, quote: &Quote) {
@@ -406,6 +416,16 @@ impl StrategyContext {
         let venue = normalize_venue(raw_venue);
         let symbol = parse_venue_symbol(&venue, raw_symbol)?;
         Ok((venue, symbol))
+    }
+
+    fn resolve_targets(&self, raw_venue: &str, raw_symbols: &[String]) -> PyResult<(Venue, Vec<Symbol>)> {
+        let venue = normalize_venue(raw_venue);
+        self.venue_services(&venue)?;
+        let mut symbols = Vec::with_capacity(raw_symbols.len());
+        for raw in raw_symbols {
+            symbols.push(parse_venue_symbol(&venue, raw)?);
+        }
+        Ok((venue, symbols))
     }
 
     fn venue_services(&self, venue: &Venue) -> PyResult<&VenueServices> {
@@ -461,35 +481,91 @@ impl StrategyContext {
         self.adapter.stop_tx.send_replace(true);
     }
 
-    // ==================== 1. 行情订阅（仅限 init 阶段调用） ====================
+    // ==================== 1. 行情动态订阅/退订（全生命周期任意回调可用） ====================
 
     /// 订阅单个 `(venue, symbol)` 的 BBO 最优买卖一档行情（驱动 `on_quote`）。
     fn subscribe_quote(&self, venue: &str, symbol: &str) -> PyResult<()> {
         let (v, s) = self.resolve_target(venue, symbol)?;
-        self.adapter.record_subscription(PendingSub::Quote(Topic::quote(v, s)))
+        self.venue_services(&v)?;
+        self.adapter.dynamic_subscriber()?.subscribe_quote(v, s);
+        Ok(())
     }
 
-    /// 批量订阅同一 `venue` 下多个 `symbols` 的 BBO 行情。
+    /// 批量订阅同一 `venue` 下多个 `symbols` 的 BBO 行情（单次合并通知上游 WS）。
     fn subscribe_quotes(&self, venue: &str, symbols: Vec<String>) -> PyResult<()> {
-        for sym in symbols {
-            self.subscribe_quote(venue, &sym)?;
-        }
+        let (v, parsed) = self.resolve_targets(venue, &symbols)?;
+        self.adapter.dynamic_subscriber()?.subscribe_quotes(&v, &parsed);
+        Ok(())
+    }
+
+    /// 退订单个 `(venue, symbol)` 的 BBO 行情。
+    fn unsubscribe_quote(&self, venue: &str, symbol: &str) -> PyResult<()> {
+        let (v, s) = self.resolve_target(venue, symbol)?;
+        self.venue_services(&v)?;
+        self.adapter.dynamic_subscriber()?.unsubscribe_quote(&v, &s);
+        Ok(())
+    }
+
+    /// 批量退订同一 `venue` 下多个 `symbols` 的 BBO 行情。
+    fn unsubscribe_quotes(&self, venue: &str, symbols: Vec<String>) -> PyResult<()> {
+        let (v, parsed) = self.resolve_targets(venue, &symbols)?;
+        self.adapter.dynamic_subscriber()?.unsubscribe_quotes(&v, &parsed);
         Ok(())
     }
 
     /// 订阅单个 `(venue, symbol)` 的多档订单簿快照（驱动 `on_order_book`）。
     fn subscribe_order_book(&self, venue: &str, symbol: &str) -> PyResult<()> {
         let (v, s) = self.resolve_target(venue, symbol)?;
-        self.adapter
-            .record_subscription(PendingSub::OrderBook(Topic::order_book(v, s)))
+        self.venue_services(&v)?;
+        self.adapter.dynamic_subscriber()?.subscribe_order_book(v, s);
+        Ok(())
     }
 
-    /// 批量订阅同一 `venue` 下多个 `symbols` 的多档订单簿。
+    /// 批量订阅同一 `venue` 下多个 `symbols` 的多档订单簿（单次合并通知上游 WS）。
     fn subscribe_order_books(&self, venue: &str, symbols: Vec<String>) -> PyResult<()> {
-        for sym in symbols {
-            self.subscribe_order_book(venue, &sym)?;
-        }
+        let (v, parsed) = self.resolve_targets(venue, &symbols)?;
+        self.adapter
+            .dynamic_subscriber()?
+            .subscribe_order_books(&v, &parsed);
         Ok(())
+    }
+
+    /// 退订单个 `(venue, symbol)` 的多档订单簿。
+    fn unsubscribe_order_book(&self, venue: &str, symbol: &str) -> PyResult<()> {
+        let (v, s) = self.resolve_target(venue, symbol)?;
+        self.venue_services(&v)?;
+        self.adapter.dynamic_subscriber()?.unsubscribe_order_book(&v, &s);
+        Ok(())
+    }
+
+    /// 批量退订同一 `venue` 下多个 `symbols` 的多档订单簿。
+    fn unsubscribe_order_books(&self, venue: &str, symbols: Vec<String>) -> PyResult<()> {
+        let (v, parsed) = self.resolve_targets(venue, &symbols)?;
+        self.adapter
+            .dynamic_subscriber()?
+            .unsubscribe_order_books(&v, &parsed);
+        Ok(())
+    }
+
+    /// 查询当前策略已订阅的多档订单簿 `(venue, symbol)` 列表（按字典序稳定排列）。
+    #[pyo3(signature = (venue = None))]
+    fn subscribed_order_books(&self, venue: Option<&str>) -> PyResult<Vec<(String, String)>> {
+        let filter_venue = match venue {
+            Some(raw) => {
+                let v = normalize_venue(raw);
+                self.venue_services(&v)?;
+                Some(v)
+            }
+            None => None,
+        };
+        let list = self
+            .adapter
+            .dynamic_subscriber()?
+            .subscribed_order_books(filter_venue.as_ref());
+        Ok(list
+            .into_iter()
+            .map(|(v, s)| (v.to_string(), s.to_string()))
+            .collect())
     }
 
     // ==================== 2. 下单/撤单/报告（严格走 Strategy trait 方法） ====================
@@ -648,10 +724,49 @@ impl StrategyContext {
 
     // ==================== 3. 本地总线缓存 / 权威订单 / 本地仓位查询 ====================
 
-    /// 读取 `TopicBus` 上该 `(venue, symbol)` 的最新一帧 BBO 行情快照。
+    /// 读取 `MarketDataCache` 上该 `(venue, symbol)` 的最新一帧 BBO 行情快照；未订阅或已退订时返回 `None`。
     fn latest_quote(&self, venue: &str, symbol: &str) -> PyResult<Option<PyQuote>> {
         let (v, s) = self.resolve_target(venue, symbol)?;
-        Ok(self.adapter.bus().latest_quote(&Topic::quote(v, s)).map(PyQuote::from))
+        if !self.adapter.is_symbol_retained(&v, &s) {
+            return Ok(None);
+        }
+        Ok(self
+            .adapter
+            .market_data_cache
+            .get(&v, &s)
+            .or_else(|| self.adapter.bus().latest_quote(&Topic::quote(v, s)))
+            .map(PyQuote::from))
+    }
+
+    /// 读取 `MarketDataCache` 上该 `(venue, symbol)` 的最新多档订单簿快照；未订阅或已退订时返回 `None`。
+    fn latest_order_book(&self, venue: &str, symbol: &str) -> PyResult<Option<PyOrderBook>> {
+        let (v, s) = self.resolve_target(venue, symbol)?;
+        if !self.adapter.is_symbol_retained(&v, &s) {
+            return Ok(None);
+        }
+        Ok(self
+            .adapter
+            .market_data_cache
+            .get_order_book(&v, &s)
+            .map(PyOrderBook::from))
+    }
+
+    /// 查询该 `(venue, symbol)` 最新一帧多档订单簿距当前的毫秒延迟；从未收到或已退订时返回 `None`。
+    fn order_book_age_ms(&self, venue: &str, symbol: &str) -> PyResult<Option<u64>> {
+        let (v, s) = self.resolve_target(venue, symbol)?;
+        if !self.adapter.is_symbol_retained(&v, &s) {
+            return Ok(None);
+        }
+        Ok(self.adapter.market_data_cache.order_book_age_ms(&v, &s))
+    }
+
+    /// 查询该 `(venue, symbol)` 最新一帧 BBO 行情距当前的毫秒延迟；从未收到或已退订时返回 `None`。
+    fn quote_age_ms(&self, venue: &str, symbol: &str) -> PyResult<Option<u64>> {
+        let (v, s) = self.resolve_target(venue, symbol)?;
+        if !self.adapter.is_symbol_retained(&v, &s) {
+            return Ok(None);
+        }
+        Ok(self.adapter.market_data_cache.quote_age_ms(&v, &s))
     }
 
     /// 查询链路健康状态（未启用健康探针时恒为 `True`）。
@@ -821,9 +936,9 @@ impl StrategyContext {
         let iv = parse_kline_interval(interval)?;
         let client = self
             .venue_services(&v)?
-            .klines
+            .market_data
             .clone()
-            .ok_or_else(|| PyRuntimeError::new_err(format!("no kline provider configured for '{v}'")))?;
+            .ok_or_else(|| PyRuntimeError::new_err(format!("no market data provider configured for '{v}'")))?;
         let bars = self.run_async(py, async move { client.klines(&s, iv, limit).await })?;
         Ok(bars.into_iter().map(PyKline::from).collect())
     }
@@ -842,9 +957,9 @@ impl StrategyContext {
         let iv = parse_kline_interval(interval)?;
         let client = self
             .venue_services(&v)?
-            .klines
+            .market_data
             .clone()
-            .ok_or_else(|| PyRuntimeError::new_err(format!("no kline provider configured for '{v}'")))?;
+            .ok_or_else(|| PyRuntimeError::new_err(format!("no market data provider configured for '{v}'")))?;
         let bars = self.run_async(py, async move { client.klines_range(&s, iv, start_ms, end_ms).await })?;
         Ok(bars.into_iter().map(PyKline::from).collect())
     }
@@ -854,9 +969,9 @@ impl StrategyContext {
         let (v, s) = self.resolve_target(venue, symbol)?;
         let client = self
             .venue_services(&v)?
-            .klines
+            .market_data
             .clone()
-            .ok_or_else(|| PyRuntimeError::new_err(format!("no kline provider configured for '{v}'")))?;
+            .ok_or_else(|| PyRuntimeError::new_err(format!("no market data provider configured for '{v}'")))?;
         let vol = self.run_async(py, async move { client.quote_volume_24h(&s).await })?;
         Ok(vol.normalize().to_string())
     }
@@ -943,10 +1058,10 @@ impl StrategyContext {
         let (v, s) = self.resolve_target(venue, symbol)?;
         let provider = self
             .venue_services(&v)?
-            .perp_market
+            .market_data
             .clone()
-            .ok_or_else(|| PyRuntimeError::new_err(format!("no perp market provider configured for '{v}'")))?;
-        let book = self.run_async(py, async move { provider.fetch_perp_order_book(&s, limit).await })?;
+            .ok_or_else(|| PyRuntimeError::new_err(format!("no market data provider configured for '{v}'")))?;
+        let book = self.run_async(py, async move { provider.fetch_order_book(&s, limit).await })?;
         Ok(PyOrderBook::from(book))
     }
 
@@ -1055,12 +1170,13 @@ impl StrategyContext {
     #[allow(clippy::too_many_arguments)]
     fn publish_mock_quote(
         &self,
+        py: Python<'_>,
         venue: &str,
         symbol: &str,
         bid: &Bound<'_, PyAny>,
         ask: &Bound<'_, PyAny>,
         bid_size: Option<&Bound<'_, PyAny>>,
-        ask_size: Option<&Bound<'_, PyAny>,>,
+        ask_size: Option<&Bound<'_, PyAny>>,
         ts_ms: Option<u64>,
     ) -> PyResult<()> {
         if !self.adapter.allow_mock_publish {
@@ -1084,7 +1200,10 @@ impl StrategyContext {
             ask_size: ask_sz,
             ts_ms: ts_ms.unwrap_or_else(crate::market_data::now_ms),
         };
+        // 若刚在同一回调内调用了 subscribe_*，短暂释放 GIL 让后台 MarketDataCache 先接好该合约的流再发布。
+        py.allow_threads(|| std::thread::sleep(Duration::from_millis(2)));
         self.adapter.bus().publish(Topic::quote(v, s), quote);
+        py.allow_threads(|| std::thread::sleep(Duration::from_millis(2)));
         Ok(())
     }
 
@@ -1093,6 +1212,7 @@ impl StrategyContext {
     #[pyo3(signature = (venue, symbol, bids, asks, *, ts_ms = None))]
     fn publish_mock_order_book(
         &self,
+        py: Python<'_>,
         venue: &str,
         symbol: &str,
         bids: Vec<(Bound<'_, PyAny>, Bound<'_, PyAny>)>,
@@ -1114,7 +1234,9 @@ impl StrategyContext {
             asks: Arc::new(parse_side(asks, "asks")?),
             ts_ms: ts_ms.unwrap_or_else(crate::market_data::now_ms),
         };
+        py.allow_threads(|| std::thread::sleep(Duration::from_millis(2)));
         self.adapter.bus().publish(Topic::order_book(v, s), book);
+        py.allow_threads(|| std::thread::sleep(Duration::from_millis(2)));
         Ok(())
     }
 }

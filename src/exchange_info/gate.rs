@@ -1,13 +1,10 @@
 use std::collections::HashMap;
-use std::sync::Arc;
 
 use anyhow::Context;
 use async_trait::async_trait;
 use rust_decimal::Decimal;
 use serde::Deserialize;
 
-use crate::market_data::now_ms;
-use crate::market_data::orderbook::OrderBookLevels;
 use crate::types::{Symbol, Venue};
 
 use super::types::{
@@ -93,7 +90,7 @@ impl GateExchangeInfoProvider {
             .send()
             .await
             .context("gate exchange_info public request failed")?;
-        super::read_http_text(resp)
+        crate::net::read_http_text(resp)
             .await
             .context("failed to read gate exchange_info public response body")
     }
@@ -236,16 +233,6 @@ impl PerpMarketProvider for GateExchangeInfoProvider {
             self.public_request("/futures/usdt/tickers", &[]),
         )?;
         parse_perpetual_market_snapshots(&contracts_text, &tickers_text)
-    }
-
-    async fn fetch_perp_order_book(&self, symbol: &Symbol, limit: usize) -> anyhow::Result<OrderBookLevels> {
-        let capped = limit.clamp(1, 100);
-        let query = vec![
-            ("contract".to_string(), gate_contract(symbol)),
-            ("limit".to_string(), capped.to_string()),
-        ];
-        let text = self.public_request("/futures/usdt/order_book", &query).await?;
-        parse_perp_order_book(&text, capped, now_ms())
     }
 }
 
@@ -573,65 +560,6 @@ fn parse_perpetual_market_snapshots(
     Ok(out)
 }
 
-#[derive(Debug, Deserialize)]
-struct GateOrderBookLevel {
-    p: serde_json::Value,
-    s: serde_json::Value,
-}
-
-#[derive(Debug, Deserialize)]
-struct GateOrderBookResponse {
-    #[serde(default)]
-    current: Option<f64>,
-    #[serde(default)]
-    asks: Vec<GateOrderBookLevel>,
-    #[serde(default)]
-    bids: Vec<GateOrderBookLevel>,
-}
-
-fn parse_perp_order_book(text: &str, limit: usize, fallback_ts_ms: u64) -> anyhow::Result<OrderBookLevels> {
-    if let Ok(err) = serde_json::from_str::<GateErrorResponse>(text) {
-        anyhow::bail!("gate order_book error {}: {}", err.label, err.message);
-    }
-    let resp: GateOrderBookResponse =
-        serde_json::from_str(text).with_context(|| format!("failed to parse gate futures order_book: {text}"))?;
-
-    let mut bids: Vec<(Decimal, Decimal)> = resp
-        .bids
-        .into_iter()
-        .filter_map(|l| {
-            let px = json_decimal(&l.p).filter(|v| *v > Decimal::ZERO)?;
-            let qty = json_decimal(&l.s).filter(|v| *v > Decimal::ZERO)?;
-            Some((px, qty))
-        })
-        .collect();
-    bids.sort_by(|a, b| b.0.cmp(&a.0));
-    bids.truncate(limit);
-
-    let mut asks: Vec<(Decimal, Decimal)> = resp
-        .asks
-        .into_iter()
-        .filter_map(|l| {
-            let px = json_decimal(&l.p).filter(|v| *v > Decimal::ZERO)?;
-            let qty = json_decimal(&l.s).filter(|v| *v > Decimal::ZERO)?;
-            Some((px, qty))
-        })
-        .collect();
-    asks.sort_by(|a, b| a.0.cmp(&b.0));
-    asks.truncate(limit);
-
-    let ts_ms = resp
-        .current
-        .filter(|&c| c > 0.0)
-        .map(|c| (c * 1000.0) as u64)
-        .unwrap_or(fallback_ts_ms);
-    Ok(OrderBookLevels {
-        bids: Arc::new(bids),
-        asks: Arc::new(asks),
-        ts_ms,
-    })
-}
-
 /// 只保留 `status == "trading"` 的 `XXX_USDT` 合约；缺费率/结算时间/周期的条目
 /// 跳过而不是拿猜测值凑数。
 fn parse_predicted_funding_rates(text: &str) -> anyhow::Result<Vec<PredictedFundingRate>> {
@@ -840,11 +768,5 @@ mod tests {
         assert_eq!(snaps[0].fee.maker_bps, "1.5".parse::<Decimal>().unwrap());
         assert_eq!(snaps[0].fee.taker_bps, Decimal::from(5));
         assert_eq!(snaps[0].quote_volume_24h, "2500000.5".parse::<Decimal>().unwrap());
-
-        let ob = r#"{"current":1700000000.5,"asks":[{"p":"0.0000126","s":12}],"bids":[{"p":"0.0000124","s":20}]}"#;
-        let book = parse_perp_order_book(ob, 20, 0).unwrap();
-        assert_eq!(book.ts_ms, 1_700_000_000_500);
-        assert_eq!(book.bids[0], ("0.0000124".parse().unwrap(), Decimal::from(20)));
-        assert_eq!(book.asks[0], ("0.0000126".parse().unwrap(), Decimal::from(12)));
     }
 }

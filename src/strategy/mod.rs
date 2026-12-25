@@ -3,14 +3,15 @@ pub mod cross_funding;
 pub mod kstar_store;
 pub mod manual;
 pub mod spread_wait;
+pub mod subscription;
 pub mod triangular;
 
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use futures_util::stream::select_all;
 use rust_decimal::Decimal;
+use tokio::sync::mpsc;
 
 use crate::market_data::now_ms;
 use crate::market_data::orderbook::OrderBookLevels;
@@ -21,6 +22,8 @@ use crate::order_manager::types::{
 use crate::report::ReportEvent;
 use crate::topic::{BoxTopicStream, Topic, TopicBus};
 use crate::types::{Quote, Symbol, Venue};
+
+pub use subscription::{DynamicSubscriber, EngineStreamAction, MarketStreamKind, SubscriptionManager};
 
 /// 某个 venue 的手续费配置，用于在计算套利收益时扣除成本。`maker_bps` 默认
 /// 等于 `taker_bps`（未显式配置更优的挂单费率时，不擅自假设成本更低）。
@@ -88,35 +91,48 @@ pub struct Opportunity {
     pub ts_ms: u64,
 }
 
-/// [`Strategy::init`] 里订阅行情用的句柄。每次 `subscribe_quote` 立即向
-/// `TopicBus` 订阅(之后发布的行情都会缓存下来，不会丢)，`init` 结束后由
-/// `ArbitrageEngine` 把全部订阅合并成一条流，驱动 `on_quote`。同一 topic 重复
-/// 订阅会被忽略，避免重复消费。
+/// [`Strategy::init`] 里订阅行情用的句柄。内部委托给绑定了当前策略名与共享
+/// [`SubscriptionManager`] 的 [`DynamicSubscriber`]：
+/// - 传统静态策略继续在 `init` 里调 `subscribe_quote` / `subscribe_order_book` 即可自动纳入多策略总管；
+/// - 需要运行期动态增删订阅的策略可通过 [`Self::dynamic_handle`] 取得 [`DynamicSubscriber`] 在任意回调中使用。
 pub struct StrategySubscriber {
-    bus: Arc<TopicBus>,
     topics: Vec<Topic>,
-    seen: HashSet<Topic>,
-    quotes: Vec<BoxTopicStream<Quote>>,
-    order_books: Vec<BoxTopicStream<OrderBookLevels>>,
+    dynamic: DynamicSubscriber,
+    action_rx: mpsc::UnboundedReceiver<EngineStreamAction>,
 }
 
 impl StrategySubscriber {
     pub fn new(bus: Arc<TopicBus>) -> Self {
+        let manager = SubscriptionManager::new(bus.clone());
+        Self::with_manager(bus, "anonymous", manager)
+    }
+
+    pub fn with_manager(
+        bus: Arc<TopicBus>,
+        strategy_id: impl Into<String>,
+        manager: Arc<SubscriptionManager>,
+    ) -> Self {
+        let (dynamic, action_rx) = DynamicSubscriber::new(strategy_id.into(), bus, manager);
         Self {
-            bus,
             topics: Vec::new(),
-            seen: HashSet::new(),
-            quotes: Vec::new(),
-            order_books: Vec::new(),
+            dynamic,
+            action_rx,
         }
     }
 
+    /// 获取可在策略整个运行期任意回调中动态订阅/退订行情的句柄。
+    pub fn dynamic_handle(&self) -> DynamicSubscriber {
+        self.dynamic.clone()
+    }
+
     pub fn subscribe_quote(&mut self, topic: Topic) {
-        if !self.seen.insert(topic.clone()) {
+        let Topic::Quote { ref venue, ref symbol } = topic else {
             return;
+        };
+        if !self.dynamic.is_quote_active(&topic) {
+            self.dynamic.subscribe_quote(venue.clone(), symbol.clone());
+            self.topics.push(topic);
         }
-        self.quotes.push(self.bus.subscribe(topic.clone()));
-        self.topics.push(topic);
     }
 
     pub fn subscribe_quotes(&mut self, topics: impl IntoIterator<Item = Topic>) {
@@ -126,11 +142,13 @@ impl StrategySubscriber {
     }
 
     pub fn subscribe_order_book(&mut self, topic: Topic) {
-        if !self.seen.insert(topic.clone()) {
+        let Topic::OrderBook { ref venue, ref symbol } = topic else {
             return;
+        };
+        if !self.dynamic.is_order_book_active(&topic) {
+            self.dynamic.subscribe_order_book(venue.clone(), symbol.clone());
+            self.topics.push(topic);
         }
-        self.order_books.push(self.bus.subscribe(topic.clone()));
-        self.topics.push(topic);
     }
 
     pub fn subscribe_order_books(&mut self, topics: impl IntoIterator<Item = Topic>) {
@@ -139,15 +157,28 @@ impl StrategySubscriber {
         }
     }
 
-    /// 已订阅的行情 topic，按订阅顺序排列。
+    /// `init` 阶段直接通过 `StrategySubscriber` 订阅的行情 topic，按订阅顺序排列。
     pub fn topics(&self) -> &[Topic] {
         &self.topics
     }
 
-    /// 把已订阅的行情/订单簿分别合并成一条流。一侧一个都没订阅时是
-    /// `select_all([])`，立即结束，不影响另一侧继续工作。
-    pub fn into_streams(self) -> (BoxTopicStream<Quote>, BoxTopicStream<OrderBookLevels>) {
-        (Box::pin(select_all(self.quotes)), Box::pin(select_all(self.order_books)))
+    /// 供 `ArbitrageEngine` 取出动态句柄与流增删动作接收端（包含 `init` 阶段已排队的全部订阅流）。
+    pub fn into_dynamic(self) -> (DynamicSubscriber, mpsc::UnboundedReceiver<EngineStreamAction>) {
+        (self.dynamic, self.action_rx)
+    }
+
+    /// 把已订阅的行情/订单簿分别合并成一条静态流（兼容独立单测调用）。
+    pub fn into_streams(mut self) -> (BoxTopicStream<Quote>, BoxTopicStream<OrderBookLevels>) {
+        let mut quotes = Vec::new();
+        let mut order_books = Vec::new();
+        while let Ok(action) = self.action_rx.try_recv() {
+            match action {
+                EngineStreamAction::AddQuote(_, stream) => quotes.push(stream),
+                EngineStreamAction::AddOrderBook(_, stream) => order_books.push(stream),
+                EngineStreamAction::RemoveQuote(_) | EngineStreamAction::RemoveOrderBook(_) => {}
+            }
+        }
+        (Box::pin(select_all(quotes)), Box::pin(select_all(order_books)))
     }
 }
 

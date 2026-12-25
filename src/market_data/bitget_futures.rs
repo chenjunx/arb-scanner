@@ -1,10 +1,10 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
 use async_trait::async_trait;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{FutureExt, Sink, SinkExt, Stream, StreamExt};
 use log::{debug, warn};
 use rust_decimal::Decimal;
 use serde::Deserialize;
@@ -15,11 +15,12 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use crate::exchange_info::bitget::{BITGET_USDT_FUTURES, bitget_symbol, parse_bitget_data};
 use crate::market_data::orderbook::{LocalOrderBook, OrderBookLevels};
 use crate::net::connect_tcp;
-use crate::topic::{Topic, TopicBus};
-use crate::types::{Quote, Symbol, Venue};
+use crate::topic::{BoxTopicStream, Topic, TopicBus};
+use crate::types::{Quote, Symbol, Venue, VenueSubscription, diff_symbol_sets};
 
 use super::{
-    Kline, KlineInterval, KlineProvider, MarketDataSource, RANGE_MAX_PAGES, closed_klines, closed_klines_in_range, now_ms,
+    Kline, KlineInterval, MarketDataProvider, MarketDataSource, RANGE_MAX_PAGES, closed_klines,
+    closed_klines_in_range, now_ms,
 };
 
 const WS_HOST: &str = "ws.bitget.com";
@@ -39,6 +40,14 @@ const CANDLES_LIMIT_MAX: usize = 1000;
 const HISTORY_CANDLES_LIMIT_MAX: usize = 200;
 /// `history-candles` 在 host 级限流之外再单独限流，见 [`crate::ratelimit`]。
 const HISTORY_CANDLES_LIMIT_KEY: &str = "bitget:/api/v2/mix/market/history-candles";
+const SYMBOLS_PER_CONTROL_FRAME: usize = 50;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WsExitReason {
+    Disconnected,
+    IdleParked,
+    BusClosed,
+}
 
 fn candle_granularity(interval: KlineInterval) -> &'static str {
     match interval {
@@ -61,15 +70,16 @@ impl BitgetFuturesSource {
         Self { venue, symbols, proxy }
     }
 
-    fn symbol_map(&self) -> HashMap<String, Symbol> {
-        self.symbols.iter().map(|s| (bitget_symbol(s), s.clone())).collect()
+    fn symbol_map_for<'a>(symbols: impl IntoIterator<Item = &'a Symbol>) -> HashMap<String, Symbol> {
+        symbols
+            .into_iter()
+            .map(|s| (bitget_symbol(s), s.clone()))
+            .collect()
     }
 
-    /// 每个 symbol 相邻地订阅 `books1` + `books` 两个频道，同一个 `args`
-    /// 数组、同一个 `op:"subscribe"` 请求。
-    fn subscribe_message(&self) -> String {
-        let args: Vec<serde_json::Value> = self
-            .symbols
+    /// 每个 symbol 相邻地订阅/退订 `books1` + `books` 两个频道。
+    fn control_message(op: &str, symbols: &[Symbol]) -> String {
+        let args: Vec<serde_json::Value> = symbols
             .iter()
             .flat_map(|s| {
                 let inst_id = bitget_symbol(s);
@@ -79,7 +89,12 @@ impl BitgetFuturesSource {
                 ]
             })
             .collect();
-        serde_json::json!({"op": "subscribe", "args": args}).to_string()
+        serde_json::json!({"op": op, "args": args}).to_string()
+    }
+
+    #[cfg(test)]
+    fn subscribe_message(&self) -> String {
+        Self::control_message("subscribe", &self.symbols)
     }
 
     async fn connect(&self) -> anyhow::Result<WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>> {
@@ -97,11 +112,25 @@ impl MarketDataSource for BitgetFuturesSource {
     }
 
     fn spawn(self: Box<Self>, bus: Arc<TopicBus>) -> JoinHandle<()> {
+        let mut sub_updates =
+            bus.subscribe::<VenueSubscription>(Topic::venue_subscription(self.venue.clone()));
+        let mut desired: BTreeSet<Symbol> = self.symbols.iter().cloned().collect();
+
         tokio::spawn(async move {
-            let symbol_map = self.symbol_map();
             let mut backoff = MIN_BACKOFF;
 
             loop {
+                drain_latest_desired(&mut sub_updates, &mut desired);
+                while desired.is_empty() {
+                    match sub_updates.next().await {
+                        Some((_, update)) => {
+                            desired = (*update.symbols).clone();
+                            drain_latest_desired(&mut sub_updates, &mut desired);
+                        }
+                        None => return,
+                    }
+                }
+
                 let mut ws = match self.connect().await {
                     Ok(ws) => ws,
                     Err(err) => {
@@ -115,79 +144,199 @@ impl MarketDataSource for BitgetFuturesSource {
                     }
                 };
 
-                if let Err(err) = ws.send(Message::Text(self.subscribe_message())).await {
-                    warn!(
-                        "bitget futures ws subscribe failed for venue={} err={err}, retrying in {:?}",
-                        self.venue, backoff
-                    );
-                    tokio::time::sleep(backoff).await;
-                    backoff = (backoff * 2).min(MAX_BACKOFF);
-                    continue;
-                }
-
                 debug!("bitget futures ws connected for venue={}", self.venue);
                 backoff = MIN_BACKOFF;
 
-                let mut books: HashMap<Symbol, LocalOrderBook> = HashMap::new();
-
-                let mut ping = tokio::time::interval(WS_PING_INTERVAL);
-                ping.tick().await;
-                let mut resync = tokio::time::interval(ORDER_BOOK_RESYNC_INTERVAL);
-                resync.tick().await;
-                loop {
-                    tokio::select! {
-                        _ = ping.tick() => {
-                            if let Err(err) = ws.send(Message::Text("ping".to_string())).await {
-                                warn!("bitget futures ws ping failed for venue={} err={err}", self.venue);
-                                break;
-                            }
-                        }
-                        _ = resync.tick() => {
-                            debug!("bitget futures ws periodic orderbook resync for venue={}, reconnecting", self.venue);
-                            break;
-                        }
-                        msg = ws.next() => {
-                            let msg = match msg {
-                                Some(Ok(msg)) => msg,
-                                Some(Err(err)) => {
-                                    warn!("bitget futures ws error for venue={} err={err}", self.venue);
-                                    break;
-                                }
-                                None => break,
-                            };
-                            let Message::Text(text) = msg else {
-                                continue;
-                            };
-                            if let Some((symbol, quote)) = parse_books1_message(&text, &symbol_map, &self.venue) {
-                                bus.publish(Topic::quote(self.venue.clone(), symbol), quote);
-                            }
-                            let mut needs_resync = false;
-                            for event in apply_book_message(&text, &symbol_map, &self.venue, &mut books) {
-                                match event {
-                                    BookEvent::Updated(symbol, levels) => {
-                                        bus.publish(Topic::order_book(self.venue.clone(), symbol), levels);
-                                    }
-                                    BookEvent::ChecksumMismatch(symbol) => {
-                                        warn!(
-                                            "bitget futures orderbook checksum mismatch for venue={} symbol={symbol}, reconnecting to resync",
-                                            self.venue
-                                        );
-                                        needs_resync = true;
-                                    }
-                                }
-                            }
-                            if needs_resync {
-                                break;
-                            }
-                        }
+                let mut subscribed = BTreeSet::new();
+                match drive_ws_stream(
+                    &mut ws,
+                    &self.venue,
+                    &mut subscribed,
+                    &mut desired,
+                    &mut sub_updates,
+                    &bus,
+                    WS_PING_INTERVAL,
+                    ORDER_BOOK_RESYNC_INTERVAL,
+                )
+                .await
+                {
+                    WsExitReason::BusClosed => return,
+                    WsExitReason::IdleParked => {
+                        debug!(
+                            "bitget futures ws parked (0 active symbols) for venue={}",
+                            self.venue
+                        );
+                        continue;
                     }
+                    WsExitReason::Disconnected => {}
                 }
 
-                warn!("bitget futures ws disconnected for venue={}, reconnecting in {:?}", self.venue, backoff);
+                warn!(
+                    "bitget futures ws disconnected for venue={}, reconnecting in {:?}",
+                    self.venue, backoff
+                );
                 tokio::time::sleep(backoff).await;
                 backoff = (backoff * 2).min(MAX_BACKOFF);
             }
         })
+    }
+}
+
+fn drain_latest_desired(
+    sub_updates: &mut BoxTopicStream<VenueSubscription>,
+    desired: &mut BTreeSet<Symbol>,
+) {
+    while let Some(Some((_, update))) = sub_updates.next().now_or_never() {
+        *desired = (*update.symbols).clone();
+    }
+}
+
+async fn apply_bitget_diff<S>(
+    ws: &mut S,
+    venue: &Venue,
+    subscribed: &mut BTreeSet<Symbol>,
+    symbol_map: &mut HashMap<String, Symbol>,
+    books: &mut HashMap<Symbol, LocalOrderBook>,
+    desired: &BTreeSet<Symbol>,
+) -> Result<(), ()>
+where
+    S: Sink<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
+{
+    let (to_add, to_remove) = diff_symbol_sets(subscribed, desired);
+    if !to_remove.is_empty() {
+        for sym in &to_remove {
+            subscribed.remove(sym);
+            symbol_map.remove(&bitget_symbol(sym));
+            books.remove(sym);
+        }
+        for chunk in to_remove.chunks(SYMBOLS_PER_CONTROL_FRAME) {
+            let frame = BitgetFuturesSource::control_message("unsubscribe", chunk);
+            if let Err(err) = ws.send(Message::Text(frame)).await {
+                warn!("bitget futures ws unsubscribe failed for venue={venue} err={err}");
+                return Err(());
+            }
+        }
+    }
+    if !to_add.is_empty() {
+        for sym in &to_add {
+            subscribed.insert(sym.clone());
+            symbol_map.insert(bitget_symbol(sym), sym.clone());
+        }
+        for chunk in to_add.chunks(SYMBOLS_PER_CONTROL_FRAME) {
+            let frame = BitgetFuturesSource::control_message("subscribe", chunk);
+            if let Err(err) = ws.send(Message::Text(frame)).await {
+                warn!("bitget futures ws subscribe failed for venue={venue} err={err}");
+                return Err(());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn drive_ws_stream<S>(
+    ws: &mut S,
+    venue: &Venue,
+    subscribed: &mut BTreeSet<Symbol>,
+    desired: &mut BTreeSet<Symbol>,
+    sub_updates: &mut BoxTopicStream<VenueSubscription>,
+    bus: &TopicBus,
+    ping_interval: Duration,
+    resync_interval: Duration,
+) -> WsExitReason
+where
+    S: Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>>
+        + Sink<Message, Error = tokio_tungstenite::tungstenite::Error>
+        + Unpin,
+{
+    let mut symbol_map = BitgetFuturesSource::symbol_map_for(subscribed.iter());
+    let mut books: HashMap<Symbol, LocalOrderBook> = HashMap::new();
+
+    drain_latest_desired(sub_updates, desired);
+    if desired.is_empty() {
+        let _ = ws.send(Message::Close(None)).await;
+        return WsExitReason::IdleParked;
+    }
+    if apply_bitget_diff(ws, venue, subscribed, &mut symbol_map, &mut books, desired)
+        .await
+        .is_err()
+    {
+        return WsExitReason::Disconnected;
+    }
+
+    let mut ping = tokio::time::interval(ping_interval);
+    ping.tick().await;
+    let mut resync = tokio::time::interval(resync_interval);
+    resync.tick().await;
+
+    loop {
+        tokio::select! {
+            update = sub_updates.next() => {
+                match update {
+                    Some((_, latest)) => {
+                        *desired = (*latest.symbols).clone();
+                        drain_latest_desired(sub_updates, desired);
+                        if desired.is_empty() {
+                            let _ = ws.send(Message::Close(None)).await;
+                            return WsExitReason::IdleParked;
+                        }
+                        if apply_bitget_diff(ws, venue, subscribed, &mut symbol_map, &mut books, desired)
+                            .await
+                            .is_err()
+                        {
+                            return WsExitReason::Disconnected;
+                        }
+                    }
+                    None => return WsExitReason::BusClosed,
+                }
+            }
+            _ = ping.tick() => {
+                if let Err(err) = ws.send(Message::Text("ping".to_string())).await {
+                    warn!("bitget futures ws ping failed for venue={venue} err={err}");
+                    return WsExitReason::Disconnected;
+                }
+            }
+            _ = resync.tick() => {
+                debug!("bitget futures ws periodic orderbook resync for venue={venue}, reconnecting");
+                return WsExitReason::Disconnected;
+            }
+            msg = ws.next() => {
+                let msg = match msg {
+                    Some(Ok(msg)) => msg,
+                    Some(Err(err)) => {
+                        warn!("bitget futures ws error for venue={venue} err={err}");
+                        return WsExitReason::Disconnected;
+                    }
+                    None => return WsExitReason::Disconnected,
+                };
+                if matches!(msg, Message::Close(_)) {
+                    return WsExitReason::Disconnected;
+                }
+                let Message::Text(text) = msg else {
+                    continue;
+                };
+                if let Some((symbol, quote)) = parse_books1_message(&text, &symbol_map, venue) {
+                    bus.publish(Topic::quote(venue.clone(), symbol), quote);
+                }
+                let mut needs_resync = false;
+                for event in apply_book_message(&text, &symbol_map, venue, &mut books) {
+                    match event {
+                        BookEvent::Updated(symbol, levels) => {
+                            bus.publish(Topic::order_book(venue.clone(), symbol), levels);
+                        }
+                        BookEvent::ChecksumMismatch(symbol) => {
+                            warn!(
+                                "bitget futures orderbook checksum mismatch for venue={venue} symbol={symbol}, reconnecting to resync"
+                            );
+                            needs_resync = true;
+                        }
+                    }
+                }
+                if needs_resync {
+                    return WsExitReason::Disconnected;
+                }
+            }
+        }
     }
 }
 
@@ -376,13 +525,13 @@ fn apply_book_message(
     events
 }
 
-/// Bitget USDT 本位永续的公开 K 线 / 24h 行情 REST 客户端，不需要签名。
-pub struct BitgetFuturesKlineClient {
+/// Bitget USDT 本位永续的公开行情 REST 客户端（K 线 / 24h 成交额 / 多档订单簿），不需要签名。
+pub struct BitgetFuturesMarketClient {
     venue: Venue,
     http: reqwest::Client,
 }
 
-impl BitgetFuturesKlineClient {
+impl BitgetFuturesMarketClient {
     pub fn new(venue: Venue, proxy: Option<&str>) -> anyhow::Result<Self> {
         let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(10));
         if let Some(proxy) = proxy {
@@ -397,16 +546,30 @@ impl BitgetFuturesKlineClient {
         let resp = self
             .http
             .get(format!("{REST_HOST}{path}"))
+            .header(reqwest::header::ACCEPT_ENCODING, "gzip")
             .query(query)
             .send()
             .await
             .with_context(|| format!("bitget request {path} failed"))?;
-        resp.text().await.context("failed to read bitget response body")
+        crate::net::read_http_text(resp)
+            .await
+            .context("failed to read bitget response body")
+    }
+}
+
+/// Bitget `merge-depth` 的 `limit` 参数只接受 `"1" / "5" / "15" / "50" / "max"`。
+fn bitget_merge_depth_limit_param(limit: usize) -> &'static str {
+    match limit {
+        0 | 1 => "1",
+        2..=5 => "5",
+        6..=15 => "15",
+        16..=50 => "50",
+        _ => "max",
     }
 }
 
 #[async_trait]
-impl KlineProvider for BitgetFuturesKlineClient {
+impl MarketDataProvider for BitgetFuturesMarketClient {
     fn venue(&self) -> Venue {
         self.venue.clone()
     }
@@ -468,6 +631,47 @@ impl KlineProvider for BitgetFuturesKlineClient {
         let text = self.public_get("/api/v2/mix/market/ticker", &query).await?;
         parse_quote_volume(&text)
     }
+
+    async fn fetch_order_book(&self, symbol: &Symbol, limit: usize) -> anyhow::Result<OrderBookLevels> {
+        let capped = limit.max(1);
+        let query = [
+            ("productType", BITGET_USDT_FUTURES.to_string()),
+            ("symbol", bitget_symbol(symbol)),
+            ("limit", bitget_merge_depth_limit_param(capped).to_string()),
+        ];
+        let text = self.public_get("/api/v2/mix/market/merge-depth", &query).await?;
+        parse_rest_order_book(&text, capped, now_ms())
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct BitgetDepthData {
+    #[serde(default)]
+    asks: Vec<Vec<Decimal>>,
+    #[serde(default)]
+    bids: Vec<Vec<Decimal>>,
+    #[serde(default)]
+    ts: serde_json::Value,
+}
+
+fn parse_rest_order_book(text: &str, limit: usize, fallback_ts_ms: u64) -> anyhow::Result<OrderBookLevels> {
+    let data: BitgetDepthData = parse_bitget_data(text, "merge-depth")?;
+    let parse_level = |row: Vec<Decimal>| -> Option<(Decimal, Decimal)> {
+        Some((*row.first()?, *row.get(1)?))
+    };
+    let ts_ms = match &data.ts {
+        serde_json::Value::String(s) => s.parse::<u64>().ok(),
+        serde_json::Value::Number(n) => n.as_u64(),
+        _ => None,
+    }
+    .filter(|&t| t > 0)
+    .unwrap_or(fallback_ts_ms);
+    Ok(OrderBookLevels::from_raw_levels(
+        data.bids.into_iter().filter_map(parse_level),
+        data.asks.into_iter().filter_map(parse_level),
+        limit,
+        ts_ms,
+    ))
 }
 
 /// 每根是 `[ts(ms), o, h, l, c, baseVol, quoteVol]`，都是字符串。
@@ -660,5 +864,166 @@ mod tests {
             r#"{"event":"error","code":30001,"msg":"bad","arg":{"instType":"USDT-FUTURES","channel":"books","instId":"BTCUSDT"}}"#,
             &map, &venue, &mut books
         ).is_empty());
+    }
+
+    #[test]
+    fn parses_rest_order_book_mixed_number_and_string_levels() {
+        let depth = r#"{"code":"00000","msg":"success","data":{
+            "asks":[[0.0251,500],["0.0252","600"]],
+            "bids":[[0.0249,600],["0.0248","700"]],
+            "ts":"1700000002000"
+        }}"#;
+        let book = parse_rest_order_book(depth, 20, 0).unwrap();
+        assert_eq!(book.ts_ms, 1_700_000_002_000);
+        assert_eq!(book.bids[0], ("0.0249".parse().unwrap(), Decimal::from(600)));
+        assert_eq!(book.asks[0], ("0.0251".parse().unwrap(), Decimal::from(500)));
+    }
+
+    struct FakeWs {
+        rx: tokio::sync::mpsc::UnboundedReceiver<Result<Message, tokio_tungstenite::tungstenite::Error>>,
+        sent_tx: tokio::sync::mpsc::UnboundedSender<Message>,
+    }
+
+    impl Stream for FakeWs {
+        type Item = Result<Message, tokio_tungstenite::tungstenite::Error>;
+
+        fn poll_next(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Self::Item>> {
+            self.rx.poll_recv(cx)
+        }
+    }
+
+    impl Sink<Message> for FakeWs {
+        type Error = tokio_tungstenite::tungstenite::Error;
+
+        fn poll_ready(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn start_send(self: std::pin::Pin<&mut Self>, item: Message) -> Result<(), Self::Error> {
+            let _ = self.sent_tx.send(item);
+            Ok(())
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn drive_ws_stream_dynamically_subscribes_evicts_local_book_and_parks() {
+        let (in_tx, in_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (sent_tx, mut sent_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut ws = FakeWs { rx: in_rx, sent_tx };
+        let venue = Venue::new("bitget_futures");
+        let bonk = Symbol::new("1000BONK", "USDT");
+        let btc = Symbol::new("BTC", "USDT");
+
+        let mut subscribed = BTreeSet::new();
+        let mut desired = BTreeSet::from([bonk.clone()]);
+        let bus = Arc::new(TopicBus::new());
+        let mut sub_updates = bus.subscribe::<VenueSubscription>(Topic::venue_subscription(venue.clone()));
+        let mut bonk_books = bus.subscribe::<OrderBookLevels>(Topic::order_book(venue.clone(), bonk.clone()));
+        let mut btc_books = bus.subscribe::<OrderBookLevels>(Topic::order_book(venue.clone(), btc.clone()));
+
+        let bus_driver = bus.clone();
+        let venue_driver = venue.clone();
+        let btc_driver = btc.clone();
+        let driver = tokio::spawn(async move {
+            let sub1 = match sent_rx.recv().await.unwrap() {
+                Message::Text(t) => serde_json::from_str::<serde_json::Value>(&t).unwrap(),
+                other => panic!("expected text frame, got {other:?}"),
+            };
+            assert_eq!(sub1["op"], "subscribe");
+            assert_eq!(sub1["args"][0]["instId"], "1000BONKUSDT");
+
+            in_tx
+                .send(Ok(Message::Text(
+                    r#"{"action":"snapshot","arg":{"instType":"USDT-FUTURES","channel":"books","instId":"1000BONKUSDT"},"data":[{"asks":[["0.021","10"]],"bids":[["0.020","15"]]}]}"#
+                        .to_string(),
+                )))
+                .unwrap();
+            let (_, book1) = tokio::time::timeout(Duration::from_millis(200), bonk_books.next())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(book1.bids[0].0, "0.020".parse::<Decimal>().unwrap());
+
+            // 在线退订 1000BONK、改订 BTC
+            bus_driver.publish(
+                Topic::venue_subscription(venue_driver.clone()),
+                VenueSubscription::from_symbols([btc_driver]),
+            );
+            let unsub = match sent_rx.recv().await.unwrap() {
+                Message::Text(t) => serde_json::from_str::<serde_json::Value>(&t).unwrap(),
+                other => panic!("expected unsubscribe text frame, got {other:?}"),
+            };
+            assert_eq!(unsub["op"], "unsubscribe");
+            assert_eq!(unsub["args"][0]["instId"], "1000BONKUSDT");
+
+            let sub_btc = match sent_rx.recv().await.unwrap() {
+                Message::Text(t) => serde_json::from_str::<serde_json::Value>(&t).unwrap(),
+                other => panic!("expected subscribe text frame, got {other:?}"),
+            };
+            assert_eq!(sub_btc["op"], "subscribe");
+            assert_eq!(sub_btc["args"][0]["instId"], "BTCUSDT");
+
+            // 已退订 1000BONK 的残留错误 checksum 帧应被忽略，不触发 ChecksumMismatch 重连
+            in_tx
+                .send(Ok(Message::Text(
+                    r#"{"action":"update","arg":{"instType":"USDT-FUTURES","channel":"books","instId":"1000BONKUSDT"},"data":[{"asks":[["0.09","1"]],"bids":[["0.08","1"]],"checksum":1}]}"#
+                        .to_string(),
+                )))
+                .unwrap();
+            in_tx
+                .send(Ok(Message::Text(
+                    r#"{"action":"snapshot","arg":{"instType":"USDT-FUTURES","channel":"books","instId":"BTCUSDT"},"data":[{"asks":[["60001","1"]],"bids":[["60000","2"]]}]}"#
+                        .to_string(),
+                )))
+                .unwrap();
+            let (_, btc_book) = tokio::time::timeout(Duration::from_millis(200), btc_books.next())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(btc_book.bids[0].0, Decimal::from(60_000));
+
+            // 全部退空 -> 优雅挂起
+            bus_driver.publish(Topic::venue_subscription(venue_driver), VenueSubscription::default());
+            let close_msg = sent_rx.recv().await.unwrap();
+            assert!(matches!(close_msg, Message::Close(_)));
+        });
+
+        let reason = tokio::time::timeout(
+            Duration::from_secs(1),
+            drive_ws_stream(
+                &mut ws,
+                &venue,
+                &mut subscribed,
+                &mut desired,
+                &mut sub_updates,
+                &bus,
+                Duration::from_secs(20),
+                Duration::from_secs(600),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reason, WsExitReason::IdleParked);
+        driver.await.unwrap();
     }
 }

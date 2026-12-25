@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 use async_trait::async_trait;
+use futures_util::{FutureExt, StreamExt};
 use log::info;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -35,12 +36,13 @@ use crate::exchange_info::types::{
     TradingFee,
 };
 use crate::exchange_info::{ExchangeInfoProvider, FundingRateProvider, PerpMarketProvider, PrecisionCache};
-use crate::market_data::binance_futures::{BinanceFuturesKlineClient, BinanceFuturesSource};
-use crate::market_data::bitget_futures::{BitgetFuturesKlineClient, BitgetFuturesSource};
-use crate::market_data::gate_futures::{GateFuturesKlineClient, GateFuturesSource};
-use crate::market_data::okx_futures::{OkxFuturesKlineClient, OkxFuturesSource};
+use crate::market_data::binance_futures::{BinanceFuturesMarketClient, BinanceFuturesSource};
+use crate::market_data::bitget_futures::{BitgetFuturesMarketClient, BitgetFuturesSource};
+use crate::market_data::cache::MarketDataCache;
+use crate::market_data::gate_futures::{GateFuturesMarketClient, GateFuturesSource};
+use crate::market_data::okx_futures::{OkxFuturesMarketClient, OkxFuturesSource};
 use crate::market_data::orderbook::OrderBookLevels;
-use crate::market_data::{Kline, KlineInterval, KlineProvider, MarketDataSource, now_ms};
+use crate::market_data::{Kline, KlineInterval, MarketDataProvider, MarketDataSource, now_ms};
 use crate::net;
 use crate::order::OrderProvider;
 use crate::order::binance_futures::{BinanceFuturesOrderProvider, BinanceFuturesUserDataStream};
@@ -61,7 +63,7 @@ use crate::pricing::FeeUsdtConverter;
 use crate::strategy::Strategy;
 use crate::strategy::cross_funding::PerpExchange;
 use crate::topic::{Topic, TopicBus};
-use crate::types::{Quote, Symbol, Venue};
+use crate::types::{Quote, Symbol, Venue, VenueSubscription};
 
 use super::adapter::{PyStrategyAdapter, QueryRuntime, VenueServices, extract_strategy_info};
 use super::{
@@ -290,10 +292,14 @@ impl EngineRunner {
                 let mut funding_providers: HashMap<Venue, Arc<dyn FundingFeeProvider>> = HashMap::new();
                 let mut sources: Vec<Box<dyn MarketDataSource>> = Vec::new();
                 let mut all_symbols_set: BTreeSet<(String, String)> = BTreeSet::new();
+                let mut initial_by_venue: HashMap<Venue, Vec<Symbol>> = HashMap::new();
+                let mut pinned_set: HashSet<(Venue, Symbol)> = HashSet::new();
 
                 for cfg in &venues {
+                    initial_by_venue.insert(cfg.venue.clone(), cfg.symbols.clone());
                     for s in &cfg.symbols {
                         all_symbols_set.insert((s.base.to_string(), s.quote.to_string()));
+                        pinned_set.insert((cfg.venue.clone(), s.clone()));
                     }
                     let venue = cfg.venue.clone();
 
@@ -319,7 +325,7 @@ impl EngineRunner {
                                     )?),
                                 }
                             };
-                            let klines: Arc<dyn KlineProvider> = Arc::new(BinanceFuturesKlineClient::new(
+                            let market_data: Arc<dyn MarketDataProvider> = Arc::new(BinanceFuturesMarketClient::new(
                                 venue.clone(),
                                 cfg.testnet,
                                 proxy.as_deref(),
@@ -364,14 +370,13 @@ impl EngineRunner {
                                 }
                             };
 
-                            if !cfg.symbols.is_empty() {
-                                sources.push(Box::new(BinanceFuturesSource::new(
-                                    venue.clone(),
-                                    cfg.symbols.clone(),
-                                    cfg.testnet,
-                                    proxy.clone(),
-                                )));
-                            }
+                            // 始终挂载 WS 行情源：初始 symbols 为空时静默挂起零建连，运行期收到动态订阅立即唤醒建连。
+                            sources.push(Box::new(BinanceFuturesSource::new(
+                                venue.clone(),
+                                cfg.symbols.clone(),
+                                cfg.testnet,
+                                proxy.clone(),
+                            )));
 
                             venue_services_map.insert(
                                 venue,
@@ -379,7 +384,7 @@ impl EngineRunner {
                                     Some(exchange_info),
                                     Some(funding_rates),
                                     Some(perp_market),
-                                    Some(klines),
+                                    Some(market_data),
                                     orders,
                                 )
                                 .with_account_and_funding(perp_account, funding_fees),
@@ -401,8 +406,8 @@ impl EngineRunner {
                                 }
                             };
                             let contract_sizes = Arc::new(ContractSizeCache::new(exchange_info.clone()));
-                            let klines: Arc<dyn KlineProvider> =
-                                Arc::new(GateFuturesKlineClient::new(venue.clone(), proxy.as_deref())?);
+                            let market_data: Arc<dyn MarketDataProvider> =
+                                Arc::new(GateFuturesMarketClient::new(venue.clone(), proxy.as_deref())?);
 
                             let (orders, perp_account, funding_fees) = if live {
                                 let (orders, perp_account, funding) = order_account_and_funding(
@@ -439,13 +444,11 @@ impl EngineRunner {
                                 }
                             };
 
-                            if !cfg.symbols.is_empty() {
-                                sources.push(Box::new(GateFuturesSource::new(
-                                    venue.clone(),
-                                    cfg.symbols.clone(),
-                                    proxy.clone(),
-                                )?));
-                            }
+                            sources.push(Box::new(GateFuturesSource::new(
+                                venue.clone(),
+                                cfg.symbols.clone(),
+                                proxy.clone(),
+                            )?));
 
                             venue_services_map.insert(
                                 venue,
@@ -453,7 +456,7 @@ impl EngineRunner {
                                     Some(exchange_info),
                                     Some(funding_rates),
                                     Some(perp_market),
-                                    Some(klines),
+                                    Some(market_data),
                                     orders,
                                 )
                                 .with_account_and_funding(perp_account, funding_fees),
@@ -463,8 +466,8 @@ impl EngineRunner {
                             let (exchange_info, funding_rates, perp_market) =
                                 info_providers(OkxExchangeInfoProvider::new(venue.clone(), proxy.as_deref())?);
                             let contract_sizes = Arc::new(ContractSizeCache::new(exchange_info.clone()));
-                            let klines: Arc<dyn KlineProvider> =
-                                Arc::new(OkxFuturesKlineClient::new(venue.clone(), proxy.as_deref())?);
+                            let market_data: Arc<dyn MarketDataProvider> =
+                                Arc::new(OkxFuturesMarketClient::new(venue.clone(), proxy.as_deref())?);
 
                             let (orders, perp_account, funding_fees) = if live {
                                 let (orders, perp_account, funding) = order_account_and_funding(
@@ -506,13 +509,11 @@ impl EngineRunner {
                                 }
                             };
 
-                            if !cfg.symbols.is_empty() {
-                                sources.push(Box::new(OkxFuturesSource::new(
-                                    venue.clone(),
-                                    cfg.symbols.clone(),
-                                    proxy.clone(),
-                                )));
-                            }
+                            sources.push(Box::new(OkxFuturesSource::new(
+                                venue.clone(),
+                                cfg.symbols.clone(),
+                                proxy.clone(),
+                            )));
 
                             venue_services_map.insert(
                                 venue,
@@ -520,7 +521,7 @@ impl EngineRunner {
                                     Some(exchange_info),
                                     Some(funding_rates),
                                     Some(perp_market),
-                                    Some(klines),
+                                    Some(market_data),
                                     orders,
                                 )
                                 .with_account_and_funding(perp_account, funding_fees),
@@ -530,8 +531,8 @@ impl EngineRunner {
                             let (exchange_info, funding_rates, perp_market) = info_providers(
                                 BitgetExchangeInfoProvider::new(venue.clone(), proxy.as_deref())?,
                             );
-                            let klines: Arc<dyn KlineProvider> =
-                                Arc::new(BitgetFuturesKlineClient::new(venue.clone(), proxy.as_deref())?);
+                            let market_data: Arc<dyn MarketDataProvider> =
+                                Arc::new(BitgetFuturesMarketClient::new(venue.clone(), proxy.as_deref())?);
 
                             let (orders, perp_account, funding_fees) = if live {
                                 let (orders, perp_account, funding) = order_account_and_funding(
@@ -567,13 +568,11 @@ impl EngineRunner {
                                 }
                             };
 
-                            if !cfg.symbols.is_empty() {
-                                sources.push(Box::new(BitgetFuturesSource::new(
-                                    venue.clone(),
-                                    cfg.symbols.clone(),
-                                    proxy.clone(),
-                                )));
-                            }
+                            sources.push(Box::new(BitgetFuturesSource::new(
+                                venue.clone(),
+                                cfg.symbols.clone(),
+                                proxy.clone(),
+                            )));
 
                             venue_services_map.insert(
                                 venue,
@@ -581,7 +580,7 @@ impl EngineRunner {
                                     Some(exchange_info),
                                     Some(funding_rates),
                                     Some(perp_market),
-                                    Some(klines),
+                                    Some(market_data),
                                     orders,
                                 )
                                 .with_account_and_funding(perp_account, funding_fees),
@@ -626,6 +625,11 @@ impl EngineRunner {
                 let position_manager = order_manager.as_ref().map(|om| om.position_manager().clone());
                 let (stop_tx, mut stop_rx) = watch::channel(false);
 
+                let market_data_cache = Arc::new(MarketDataCache::new());
+                let cache_handle = market_data_cache
+                    .clone()
+                    .spawn_for_venues(bus.clone(), initial_by_venue.clone());
+
                 let adapter = PyStrategyAdapter::new(
                     strategy_name,
                     bus.clone(),
@@ -633,6 +637,8 @@ impl EngineRunner {
                     callbacks,
                     query_rt,
                     venue_services_map,
+                    market_data_cache,
+                    pinned_set,
                     order_manager,
                     position_manager,
                     None,
@@ -661,7 +667,9 @@ impl EngineRunner {
                 };
 
                 let strategies: Vec<Box<dyn Strategy>> = vec![Box::new(adapter.clone())];
-                let engine_fut = ArbitrageEngine::new(strategies).run(bus);
+                let engine_fut = ArbitrageEngine::new(strategies)
+                    .with_pinned_symbols(initial_by_venue)
+                    .run(bus);
 
                 let run_result: anyhow::Result<()> = tokio::select! {
                     res = engine_fut => res,
@@ -682,6 +690,7 @@ impl EngineRunner {
                     h.abort();
                 }
                 adapter.invoke_stop();
+                cache_handle.abort();
                 for handle in stream_handles.into_iter().chain(source_handles) {
                     handle.abort();
                 }
@@ -1024,12 +1033,10 @@ struct MockExchangeInfo {
     venue: Venue,
     symbols: Vec<Symbol>,
     default_spec: PerpContractSpec,
-    default_mid: Decimal,
     precisions: Vec<MarketPrecision>,
     snapshots: Vec<PerpMarketSnapshot>,
     predicted_rates: Vec<PredictedFundingRate>,
     recent_rates: HashMap<Symbol, Vec<FundingRateRecord>>,
-    books: HashMap<Symbol, OrderBookLevels>,
 }
 
 #[async_trait]
@@ -1114,48 +1121,17 @@ impl PerpMarketProvider for MockExchangeInfo {
     async fn perpetual_market_snapshots(&self) -> anyhow::Result<Vec<PerpMarketSnapshot>> {
         Ok(self.snapshots.clone())
     }
-
-    async fn fetch_perp_order_book(&self, symbol: &Symbol, limit: usize) -> anyhow::Result<OrderBookLevels> {
-        if let Some(book) = self.books.get(symbol) {
-            let mut b = (*book.bids).clone();
-            b.truncate(limit);
-            let mut a = (*book.asks).clone();
-            a.truncate(limit);
-            return Ok(OrderBookLevels {
-                bids: Arc::new(b),
-                asks: Arc::new(a),
-                ts_ms: book.ts_ms,
-            });
-        }
-        let mid = self
-            .snapshots
-            .iter()
-            .find(|s| &s.symbol == symbol)
-            .map(|s| s.mark_price)
-            .unwrap_or(self.default_mid);
-        let step = (mid * Decimal::new(2, 4)).max(Decimal::new(1, 8));
-        let mut bids = Vec::new();
-        let mut asks = Vec::new();
-        for i in 0..limit.min(20) {
-            let offset = step * Decimal::from((i + 1) as u64);
-            bids.push(((mid - offset).max(step), Decimal::from(1000)));
-            asks.push((mid + offset, Decimal::from(1000)));
-        }
-        Ok(OrderBookLevels {
-            bids: Arc::new(bids),
-            asks: Arc::new(asks),
-            ts_ms: now_ms(),
-        })
-    }
 }
 
-struct MockKlineProvider {
+struct MockMarketClient {
     venue: Venue,
     base_price: Decimal,
+    marks_by_symbol: HashMap<Symbol, Decimal>,
+    books: HashMap<Symbol, OrderBookLevels>,
 }
 
 #[async_trait]
-impl KlineProvider for MockKlineProvider {
+impl MarketDataProvider for MockMarketClient {
     fn venue(&self) -> Venue {
         self.venue.clone()
     }
@@ -1191,6 +1167,34 @@ impl KlineProvider for MockKlineProvider {
 
     async fn quote_volume_24h(&self, _symbol: &Symbol) -> anyhow::Result<Decimal> {
         Ok(Decimal::from(10_000_000))
+    }
+
+    async fn fetch_order_book(&self, symbol: &Symbol, limit: usize) -> anyhow::Result<OrderBookLevels> {
+        if let Some(book) = self.books.get(symbol) {
+            let mut b = (*book.bids).clone();
+            b.truncate(limit);
+            let mut a = (*book.asks).clone();
+            a.truncate(limit);
+            return Ok(OrderBookLevels {
+                bids: Arc::new(b),
+                asks: Arc::new(a),
+                ts_ms: book.ts_ms,
+            });
+        }
+        let mid = self.marks_by_symbol.get(symbol).copied().unwrap_or(self.base_price);
+        let step = (mid * Decimal::new(2, 4)).max(Decimal::new(1, 8));
+        let mut bids = Vec::new();
+        let mut asks = Vec::new();
+        for i in 0..limit.min(20) {
+            let offset = step * Decimal::from((i + 1) as u64);
+            bids.push(((mid - offset).max(step), Decimal::from(1000)));
+            asks.push((mid + offset, Decimal::from(1000)));
+        }
+        Ok(OrderBookLevels {
+            bids: Arc::new(bids),
+            asks: Arc::new(asks),
+            ts_ms: now_ms(),
+        })
     }
 }
 
@@ -1793,49 +1797,91 @@ impl OrderStreamSource for MockOrderStream {
     }
 }
 
-fn spawn_mock_market_feed(cfg: MockVenueConfig, bus: Arc<TopicBus>, interval_ms: u64) -> JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut mids: Vec<Decimal> = vec![cfg.initial_mid; cfg.symbols.len()];
-        let mut interval = tokio::time::interval(Duration::from_millis(interval_ms));
-        loop {
-            interval.tick().await;
-            let ts_ms = now_ms();
-            for (idx, symbol) in cfg.symbols.iter().enumerate() {
-                let drift: f64 = if cfg.volatility > 0.0 {
-                    use rand::Rng;
-                    rand::thread_rng().gen_range(-cfg.volatility..=cfg.volatility)
-                } else {
-                    0.0
-                };
-                let drift_factor = Decimal::from_f64(1.0 + drift).unwrap_or(Decimal::ONE);
-                mids[idx] = (mids[idx] * drift_factor).max(cfg.price_tick);
-                let half_spread = Decimal::from_f64(cfg.spread / 2.0).unwrap_or_default();
-                let spread_amt = mids[idx] * half_spread;
-                let bid = (mids[idx] - spread_amt).round_dp(6);
-                let ask = (mids[idx] + spread_amt).round_dp(6);
+fn spawn_mock_market_feed(
+    cfg: MockVenueConfig,
+    marks_by_symbol: HashMap<Symbol, Decimal>,
+    bus: Arc<TopicBus>,
+    interval_ms: u64,
+) -> JoinHandle<()> {
+    let mut sub_updates =
+        bus.subscribe::<VenueSubscription>(Topic::venue_subscription(cfg.venue.clone()));
+    let mut active_symbols: BTreeSet<Symbol> = cfg.symbols.iter().cloned().collect();
 
-                let quote = Quote {
-                    bid,
-                    bid_size: Decimal::from(10),
-                    ask,
-                    ask_size: Decimal::from(10),
-                    ts_ms,
-                };
-                let book = OrderBookLevels {
-                    bids: Arc::new(vec![
-                        (bid, Decimal::from(10)),
-                        ((bid - cfg.price_tick).max(cfg.price_tick), Decimal::from(25)),
-                        ((bid - cfg.price_tick * Decimal::TWO).max(cfg.price_tick), Decimal::from(50)),
-                    ]),
-                    asks: Arc::new(vec![
-                        (ask, Decimal::from(10)),
-                        (ask + cfg.price_tick, Decimal::from(25)),
-                        (ask + cfg.price_tick * Decimal::TWO, Decimal::from(50)),
-                    ]),
-                    ts_ms,
-                };
-                bus.publish(Topic::quote(cfg.venue.clone(), symbol.clone()), quote);
-                bus.publish(Topic::order_book(cfg.venue.clone(), symbol.clone()), book);
+    tokio::spawn(async move {
+        let mut mids: HashMap<Symbol, Decimal> = active_symbols
+            .iter()
+            .map(|s| {
+                let init_mid = marks_by_symbol.get(s).copied().unwrap_or(cfg.initial_mid);
+                (s.clone(), init_mid)
+            })
+            .collect();
+        let mut interval = tokio::time::interval(Duration::from_millis(interval_ms));
+
+        loop {
+            tokio::select! {
+                update = sub_updates.next() => {
+                    match update {
+                        Some((_, mut latest)) => {
+                            while let Some(Some((_, newer))) = sub_updates.next().now_or_never() {
+                                latest = newer;
+                            }
+                            active_symbols = (*latest.symbols).clone();
+                            mids.retain(|sym, _| active_symbols.contains(sym));
+                            for sym in &active_symbols {
+                                mids.entry(sym.clone()).or_insert_with(|| {
+                                    marks_by_symbol.get(sym).copied().unwrap_or(cfg.initial_mid)
+                                });
+                            }
+                        }
+                        None => return,
+                    }
+                }
+                _ = interval.tick() => {
+                    if active_symbols.is_empty() {
+                        continue;
+                    }
+                    let ts_ms = now_ms();
+                    for symbol in &active_symbols {
+                        let mid = mids
+                            .entry(symbol.clone())
+                            .or_insert_with(|| marks_by_symbol.get(symbol).copied().unwrap_or(cfg.initial_mid));
+                        let drift: f64 = if cfg.volatility > 0.0 {
+                            use rand::Rng;
+                            rand::thread_rng().gen_range(-cfg.volatility..=cfg.volatility)
+                        } else {
+                            0.0
+                        };
+                        let drift_factor = Decimal::from_f64(1.0 + drift).unwrap_or(Decimal::ONE);
+                        *mid = (*mid * drift_factor).max(cfg.price_tick);
+                        let half_spread = Decimal::from_f64(cfg.spread / 2.0).unwrap_or_default();
+                        let spread_amt = *mid * half_spread;
+                        let bid = (*mid - spread_amt).round_dp(6);
+                        let ask = (*mid + spread_amt).round_dp(6);
+
+                        let quote = Quote {
+                            bid,
+                            bid_size: Decimal::from(10),
+                            ask,
+                            ask_size: Decimal::from(10),
+                            ts_ms,
+                        };
+                        let book = OrderBookLevels {
+                            bids: Arc::new(vec![
+                                (bid, Decimal::from(10)),
+                                ((bid - cfg.price_tick).max(cfg.price_tick), Decimal::from(25)),
+                                ((bid - cfg.price_tick * Decimal::TWO).max(cfg.price_tick), Decimal::from(50)),
+                            ]),
+                            asks: Arc::new(vec![
+                                (ask, Decimal::from(10)),
+                                (ask + cfg.price_tick, Decimal::from(25)),
+                                (ask + cfg.price_tick * Decimal::TWO, Decimal::from(50)),
+                            ]),
+                            ts_ms,
+                        };
+                        bus.publish(Topic::quote(cfg.venue.clone(), symbol.clone()), quote);
+                        bus.publish(Topic::order_book(cfg.venue.clone(), symbol.clone()), book);
+                    }
+                }
             }
         }
     })
@@ -1891,10 +1937,19 @@ impl MockRunner {
                 let mut venue_services_map = HashMap::new();
                 let mut stream_sources: Vec<Box<dyn OrderStreamSource>> = Vec::new();
                 let mut feed_configs = Vec::new();
+                let mut initial_by_venue: HashMap<Venue, Vec<Symbol>> = HashMap::new();
+                let mut pinned_set: HashSet<(Venue, Symbol)> = HashSet::new();
 
                 for cfg in &venues {
+                    initial_by_venue.insert(cfg.venue.clone(), cfg.symbols.clone());
                     for sym in &cfg.symbols {
                         risk_limits.insert((cfg.venue.clone(), sym.clone()), cfg.limits.clone());
+                        pinned_set.insert((cfg.venue.clone(), sym.clone()));
+                    }
+                    for snap in &cfg.custom_snapshots {
+                        risk_limits
+                            .entry((cfg.venue.clone(), snap.symbol.clone()))
+                            .or_insert_with(|| cfg.limits.clone());
                     }
                     let qty_prec = QtyPrecision { qty_step: cfg.qty_step, min_qty: cfg.min_qty };
                     let default_spec = PerpContractSpec {
@@ -1957,16 +2012,16 @@ impl MockRunner {
                         venue: cfg.venue.clone(),
                         symbols: cfg.symbols.clone(),
                         default_spec,
-                        default_mid: cfg.initial_mid,
                         precisions,
                         snapshots,
                         predicted_rates: cfg.predicted_rates.clone(),
                         recent_rates: cfg.recent_rates.clone(),
-                        books: cfg.custom_books.clone(),
                     });
-                    let klines: Arc<dyn KlineProvider> = Arc::new(MockKlineProvider {
+                    let market_data: Arc<dyn MarketDataProvider> = Arc::new(MockMarketClient {
                         venue: cfg.venue.clone(),
                         base_price: cfg.initial_mid,
+                        marks_by_symbol: marks_by_symbol.clone(),
+                        books: cfg.custom_books.clone(),
                     });
 
                     let (tx, rx) = mpsc::unbounded_channel();
@@ -1974,7 +2029,7 @@ impl MockRunner {
                         venue: cfg.venue.clone(),
                         bus: bus.clone(),
                         fallback_mid: cfg.initial_mid,
-                        marks_by_symbol,
+                        marks_by_symbol: marks_by_symbol.clone(),
                         fees_by_symbol,
                         default_fee: TradingFee {
                             maker_bps: Decimal::TWO,
@@ -2011,14 +2066,14 @@ impl MockRunner {
                             Some(info),
                             Some(funding_rates),
                             Some(perp_market),
-                            Some(klines),
+                            Some(market_data),
                             Some(orders),
                         )
                         .with_account_and_funding(Some(perp_account), Some(funding_fees))
                         .with_preloaded_precision(cache),
                     );
                     if let Some(ms) = cfg.tick_interval_ms {
-                        feed_configs.push((cfg.clone(), ms));
+                        feed_configs.push((cfg.clone(), marks_by_symbol, ms));
                     }
                 }
 
@@ -2052,6 +2107,13 @@ impl MockRunner {
                     bg_handles.push(handle.join);
                 }
 
+                let market_data_cache = Arc::new(MarketDataCache::new());
+                bg_handles.push(
+                    market_data_cache
+                        .clone()
+                        .spawn_for_venues(bus.clone(), initial_by_venue.clone()),
+                );
+
                 let (stop_tx, mut stop_rx) = watch::channel(false);
                 let adapter = PyStrategyAdapter::new(
                     strategy_name,
@@ -2060,6 +2122,8 @@ impl MockRunner {
                     callbacks,
                     query_rt,
                     venue_services_map,
+                    market_data_cache,
+                    pinned_set,
                     Some(order_manager),
                     Some(position_manager),
                     None,
@@ -2068,8 +2132,8 @@ impl MockRunner {
                     stop_tx,
                 );
 
-                for (cfg, ms) in feed_configs {
-                    bg_handles.push(spawn_mock_market_feed(cfg, bus.clone(), ms));
+                for (cfg, marks_by_symbol, ms) in feed_configs {
+                    bg_handles.push(spawn_mock_market_feed(cfg, marks_by_symbol, bus.clone(), ms));
                 }
 
                 if let Some(ms) = timer_interval_ms
@@ -2087,7 +2151,9 @@ impl MockRunner {
                 }
 
                 let strategies: Vec<Box<dyn Strategy>> = vec![Box::new(adapter.clone())];
-                let engine_fut = ArbitrageEngine::new(strategies).run(bus);
+                let engine_fut = ArbitrageEngine::new(strategies)
+                    .with_pinned_symbols(initial_by_venue)
+                    .run(bus);
 
                 let timeout_fut = async {
                     match max_runtime_ms {

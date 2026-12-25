@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
@@ -7,7 +6,6 @@ use async_trait::async_trait;
 use rust_decimal::Decimal;
 use serde::Deserialize;
 
-use crate::market_data::orderbook::OrderBookLevels;
 use crate::types::{Symbol, Venue};
 
 use super::binance::binance_perp_contract_spec;
@@ -52,7 +50,7 @@ impl BitgetExchangeInfoProvider {
             .send()
             .await
             .with_context(|| format!("bitget request {path} failed"))?;
-        super::read_http_text(resp)
+        crate::net::read_http_text(resp)
             .await
             .context("failed to read bitget response body")
     }
@@ -164,16 +162,6 @@ fn default_bitget_perp_fee() -> TradingFee {
     }
 }
 
-fn bitget_merge_depth_limit_param(limit: usize) -> &'static str {
-    match limit {
-        0..=1 => "1",
-        2..=5 => "5",
-        6..=15 => "15",
-        16..=50 => "50",
-        _ => "max",
-    }
-}
-
 #[async_trait]
 impl PerpMarketProvider for BitgetExchangeInfoProvider {
     fn venue(&self) -> Venue {
@@ -187,17 +175,6 @@ impl PerpMarketProvider for BitgetExchangeInfoProvider {
             self.public_get("/api/v2/mix/market/tickers", &query),
         )?;
         parse_perpetual_market_snapshots(&contracts_text, &tickers_text)
-    }
-
-    async fn fetch_perp_order_book(&self, symbol: &Symbol, limit: usize) -> anyhow::Result<OrderBookLevels> {
-        let capped = limit.max(1);
-        let query = [
-            ("productType", BITGET_USDT_FUTURES.to_string()),
-            ("symbol", bitget_symbol(symbol)),
-            ("limit", bitget_merge_depth_limit_param(capped).to_string()),
-        ];
-        let text = self.public_get("/api/v2/mix/market/merge-depth", &query).await?;
-        parse_perp_order_book(&text, capped, now_ms())
     }
 }
 
@@ -498,64 +475,6 @@ fn parse_perpetual_market_snapshots(
     Ok(out)
 }
 
-fn json_val_decimal(value: &serde_json::Value) -> Option<Decimal> {
-    match value {
-        serde_json::Value::String(s) => opt_decimal(s),
-        serde_json::Value::Number(n) => n.to_string().parse().ok(),
-        _ => None,
-    }
-}
-
-#[derive(Debug, Deserialize)]
-struct BitgetDepthData {
-    #[serde(default)]
-    asks: Vec<Vec<serde_json::Value>>,
-    #[serde(default)]
-    bids: Vec<Vec<serde_json::Value>>,
-    #[serde(default)]
-    ts: serde_json::Value,
-}
-
-fn parse_perp_order_book(text: &str, limit: usize, fallback_ts_ms: u64) -> anyhow::Result<OrderBookLevels> {
-    let data: BitgetDepthData = parse_bitget_data(text, "merge-depth")?;
-    let mut bids: Vec<(Decimal, Decimal)> = data
-        .bids
-        .into_iter()
-        .filter_map(|row| {
-            let px = json_val_decimal(row.first()?).filter(|v| *v > Decimal::ZERO)?;
-            let qty = json_val_decimal(row.get(1)?).filter(|v| *v > Decimal::ZERO)?;
-            Some((px, qty))
-        })
-        .collect();
-    bids.sort_by(|a, b| b.0.cmp(&a.0));
-    bids.truncate(limit);
-
-    let mut asks: Vec<(Decimal, Decimal)> = data
-        .asks
-        .into_iter()
-        .filter_map(|row| {
-            let px = json_val_decimal(row.first()?).filter(|v| *v > Decimal::ZERO)?;
-            let qty = json_val_decimal(row.get(1)?).filter(|v| *v > Decimal::ZERO)?;
-            Some((px, qty))
-        })
-        .collect();
-    asks.sort_by(|a, b| a.0.cmp(&b.0));
-    asks.truncate(limit);
-
-    let ts_ms = match &data.ts {
-        serde_json::Value::String(s) => s.parse::<u64>().ok(),
-        serde_json::Value::Number(n) => n.as_u64(),
-        _ => None,
-    }
-    .filter(|&t| t > 0)
-    .unwrap_or(fallback_ts_ms);
-    Ok(OrderBookLevels {
-        bids: Arc::new(bids),
-        asks: Arc::new(asks),
-        ts_ms,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -647,15 +566,5 @@ mod tests {
         assert_eq!(s.fee.maker_bps, Decimal::from(2));
         assert_eq!(s.fee.taker_bps, Decimal::from(6));
         assert_eq!(s.quote_volume_24h, d("3200000"));
-
-        let depth = r#"{"code":"00000","msg":"success","data":{
-            "asks":[[0.0251,500],["0.0252","600"]],
-            "bids":[[0.0249,600],["0.0248","700"]],
-            "ts":"1700000002000"
-        }}"#;
-        let book = parse_perp_order_book(depth, 20, 0).unwrap();
-        assert_eq!(book.ts_ms, 1_700_000_002_000);
-        assert_eq!(book.bids[0], (d("0.0249"), d("600")));
-        assert_eq!(book.asks[0], (d("0.0251"), d("500")));
     }
 }

@@ -77,3 +77,23 @@ async fn read_http_status_line(stream: &mut TcpStream) -> anyhow::Result<String>
     let text = String::from_utf8_lossy(&header);
     Ok(text.lines().next().unwrap_or_default().to_string())
 }
+
+/// 读取 HTTP 响应文本，自动透明解压 `Content-Encoding: gzip`（复用工程已有的 `flate2`，
+/// 将各交易所全量合约/行情大 JSON 体积压缩 10x+，避免经本地代理拉取大包超时）。
+pub async fn read_http_text(resp: reqwest::Response) -> anyhow::Result<String> {
+    let is_gzip = resp
+        .headers()
+        .get(reqwest::header::CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|enc| enc.eq_ignore_ascii_case("gzip") || enc.eq_ignore_ascii_case("x-gzip"));
+    let bytes = resp.bytes().await?;
+    if is_gzip {
+        use std::io::Read as _;
+        let mut decoder = flate2::read::GzDecoder::new(&bytes[..]);
+        let mut out = String::new();
+        decoder.read_to_string(&mut out)?;
+        Ok(out)
+    } else {
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+}

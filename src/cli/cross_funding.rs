@@ -27,10 +27,10 @@ use crate::exchange_info::bitget::BitgetExchangeInfoProvider;
 use crate::exchange_info::gate::GateExchangeInfoProvider;
 use crate::exchange_info::okx::OkxExchangeInfoProvider;
 use crate::market_data::{HOUR_MS, MarketDataSource};
-use crate::market_data::binance_futures::{BinanceFuturesKlineClient, BinanceFuturesSource};
-use crate::market_data::bitget_futures::{BitgetFuturesKlineClient, BitgetFuturesSource};
-use crate::market_data::gate_futures::{GateFuturesKlineClient, GateFuturesSource};
-use crate::market_data::okx_futures::{OkxFuturesKlineClient, OkxFuturesSource};
+use crate::market_data::binance_futures::{BinanceFuturesMarketClient, BinanceFuturesSource};
+use crate::market_data::bitget_futures::{BitgetFuturesMarketClient, BitgetFuturesSource};
+use crate::market_data::gate_futures::{GateFuturesMarketClient, GateFuturesSource};
+use crate::market_data::okx_futures::{OkxFuturesMarketClient, OkxFuturesSource};
 use crate::net;
 use crate::order::OrderProvider;
 use crate::order::binance_futures::{BinanceFuturesOrderProvider, BinanceFuturesUserDataStream};
@@ -221,7 +221,7 @@ pub async fn run(args: CrossFundingArgs) -> anyhow::Result<()> {
                             testnet,
                             proxy.as_deref(),
                         )?),
-                        klines: Arc::new(BinanceFuturesKlineClient::new(venue.clone(), testnet, proxy.as_deref())?),
+                        market_data: Arc::new(BinanceFuturesMarketClient::new(venue.clone(), testnet, proxy.as_deref())?),
                         orders,
                     },
                     Box::new(
@@ -249,7 +249,7 @@ pub async fn run(args: CrossFundingArgs) -> anyhow::Result<()> {
                 (
                     VenueClients {
                         exchange_info,
-                        klines: Arc::new(GateFuturesKlineClient::new(venue.clone(), proxy.as_deref())?),
+                        market_data: Arc::new(GateFuturesMarketClient::new(venue.clone(), proxy.as_deref())?),
                         orders,
                     },
                     Box::new(
@@ -273,7 +273,7 @@ pub async fn run(args: CrossFundingArgs) -> anyhow::Result<()> {
                 (
                     VenueClients {
                         exchange_info,
-                        klines: Arc::new(OkxFuturesKlineClient::new(venue.clone(), proxy.as_deref())?),
+                        market_data: Arc::new(OkxFuturesMarketClient::new(venue.clone(), proxy.as_deref())?),
                         orders,
                     },
                     Box::new(
@@ -293,7 +293,7 @@ pub async fn run(args: CrossFundingArgs) -> anyhow::Result<()> {
                 (
                     VenueClients {
                         exchange_info: Arc::new(BitgetExchangeInfoProvider::new(venue.clone(), proxy.as_deref())?),
-                        klines: Arc::new(BitgetFuturesKlineClient::new(venue.clone(), proxy.as_deref())?),
+                        market_data: Arc::new(BitgetFuturesMarketClient::new(venue.clone(), proxy.as_deref())?),
                         orders,
                     },
                     Box::new(

@@ -1,10 +1,10 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
 use async_trait::async_trait;
-use futures_util::{Sink, SinkExt, Stream, StreamExt};
+use futures_util::{FutureExt, Sink, SinkExt, Stream, StreamExt};
 use log::{debug, warn};
 use rust_decimal::Decimal;
 use serde::Deserialize;
@@ -12,13 +12,14 @@ use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
-use crate::net::connect_tcp;
 use crate::market_data::orderbook::OrderBookLevels;
-use crate::topic::{Topic, TopicBus};
-use crate::types::{Quote, Symbol, Venue};
+use crate::net::connect_tcp;
+use crate::topic::{BoxTopicStream, Topic, TopicBus};
+use crate::types::{Quote, Symbol, Venue, VenueSubscription, diff_symbol_sets};
 
 use super::{
-    Kline, KlineInterval, KlineProvider, MarketDataSource, RANGE_MAX_PAGES, closed_klines, closed_klines_in_range, now_ms,
+    Kline, KlineInterval, MarketDataProvider, MarketDataSource, RANGE_MAX_PAGES, closed_klines,
+    closed_klines_in_range, now_ms,
 };
 
 const MAINNET_WS_HOST: &str = "fstream.binance.com";
@@ -33,6 +34,15 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const PING_INTERVAL: Duration = Duration::from_secs(20);
 const PING_SEND_TIMEOUT: Duration = Duration::from_secs(10);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// 单帧 `SUBSCRIBE` / `UNSUBSCRIBE` 最多携带的合约数（每合约 2 个 stream，40 合约 = 80 params）。
+const SYMBOLS_PER_CONTROL_FRAME: usize = 40;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WsExitReason {
+    Disconnected,
+    IdleParked,
+    BusClosed,
+}
 
 /// 币安 U 本位永续合约行情源：通过 combined stream WebSocket 订阅 bookTicker 和
 /// 20 档深度快照,断线后自动按指数退避重连。支持通过 HTTP CONNECT 代理出网。
@@ -66,24 +76,48 @@ impl BinanceFuturesSource {
         format!("{}{}", symbol.base, symbol.quote).to_ascii_uppercase()
     }
 
-    fn symbol_map(&self) -> HashMap<String, Symbol> {
-        self.symbols
-            .iter()
+    fn symbol_streams(symbol: &Symbol) -> [String; 2] {
+        let lower = Self::binance_symbol(symbol).to_ascii_lowercase();
+        [format!("{lower}@bookTicker"), format!("{lower}@depth20@100ms")]
+    }
+
+    fn symbol_map_for<'a>(symbols: impl IntoIterator<Item = &'a Symbol>) -> HashMap<String, Symbol> {
+        symbols
+            .into_iter()
             .map(|s| (Self::binance_symbol(s), s.clone()))
             .collect()
     }
 
+    #[cfg(test)]
     fn stream_url(&self) -> String {
-        let streams = self
-            .symbols
-            .iter()
-            .flat_map(|s| {
-                let symbol = Self::binance_symbol(s).to_ascii_lowercase();
-                [format!("{symbol}@bookTicker"), format!("{symbol}@depth20@100ms")]
-            })
+        Self::stream_url_for(self.ws_host, self.ws_port, &self.symbols)
+    }
+
+    fn stream_url_for<'a>(
+        ws_host: &str,
+        ws_port: u16,
+        symbols: impl IntoIterator<Item = &'a Symbol>,
+    ) -> String {
+        let streams = symbols
+            .into_iter()
+            .flat_map(Self::symbol_streams)
             .collect::<Vec<_>>()
             .join("/");
-        format!("wss://{}:{}/stream?streams={}", self.ws_host, self.ws_port, streams)
+        if streams.is_empty() {
+            format!("wss://{ws_host}:{ws_port}/stream")
+        } else {
+            format!("wss://{ws_host}:{ws_port}/stream?streams={streams}")
+        }
+    }
+
+    fn control_message(method: &str, symbols: &[Symbol], id: u64) -> String {
+        let params: Vec<String> = symbols.iter().flat_map(Self::symbol_streams).collect();
+        serde_json::json!({
+            "method": method,
+            "params": params,
+            "id": id,
+        })
+        .to_string()
     }
 
     /// 建连:先拿到 TCP 流(直连或经代理隧道),再在其上做 TLS + WebSocket 握手。
@@ -106,12 +140,34 @@ impl MarketDataSource for BinanceFuturesSource {
     }
 
     fn spawn(self: Box<Self>, bus: Arc<TopicBus>) -> JoinHandle<()> {
+        // 在调用线程同步订阅单所目标集合主题，确保紧随其后的 Strategy::init 广播零丢包。
+        let mut sub_updates =
+            bus.subscribe::<VenueSubscription>(Topic::venue_subscription(self.venue.clone()));
+        let mut desired: BTreeSet<Symbol> = self.symbols.iter().cloned().collect();
+
         tokio::spawn(async move {
-            let symbol_map = self.symbol_map();
-            let url = self.stream_url();
             let mut backoff = MIN_BACKOFF;
 
             loop {
+                drain_latest_desired(&mut sub_updates, &mut desired);
+                while desired.is_empty() {
+                    match sub_updates.next().await {
+                        Some((_, update)) => {
+                            desired = (*update.symbols).clone();
+                            drain_latest_desired(&mut sub_updates, &mut desired);
+                        }
+                        None => return,
+                    }
+                }
+
+                // URL 首帧最多拼接首批合约防止超长，其余合约在连接进入 drive_ws_stream 后自动 diff 补订。
+                let initial: BTreeSet<Symbol> = desired
+                    .iter()
+                    .take(SYMBOLS_PER_CONTROL_FRAME)
+                    .cloned()
+                    .collect();
+                let url = Self::stream_url_for(self.ws_host, self.ws_port, &initial);
+
                 let mut ws = match self.connect(&url).await {
                     Ok(ws) => ws,
                     Err(err) => {
@@ -127,7 +183,29 @@ impl MarketDataSource for BinanceFuturesSource {
                 debug!("binance futures ws connected for venue={}", self.venue);
                 backoff = MIN_BACKOFF;
 
-                drive_ws_stream(&mut ws, &self.venue, &symbol_map, &bus, PING_INTERVAL, IDLE_TIMEOUT).await;
+                let mut subscribed = initial;
+                match drive_ws_stream(
+                    &mut ws,
+                    &self.venue,
+                    &mut subscribed,
+                    &mut desired,
+                    &mut sub_updates,
+                    &bus,
+                    PING_INTERVAL,
+                    IDLE_TIMEOUT,
+                )
+                .await
+                {
+                    WsExitReason::BusClosed => return,
+                    WsExitReason::IdleParked => {
+                        debug!(
+                            "binance futures ws parked (0 active symbols) for venue={}",
+                            self.venue
+                        );
+                        continue;
+                    }
+                    WsExitReason::Disconnected => {}
+                }
 
                 warn!(
                     "binance futures ws disconnected for venue={}, reconnecting in {:?}",
@@ -140,18 +218,91 @@ impl MarketDataSource for BinanceFuturesSource {
     }
 }
 
+fn drain_latest_desired(
+    sub_updates: &mut BoxTopicStream<VenueSubscription>,
+    desired: &mut BTreeSet<Symbol>,
+) {
+    while let Some(Some((_, update))) = sub_updates.next().now_or_never() {
+        *desired = (*update.symbols).clone();
+    }
+}
+
+async fn apply_binance_diff<S>(
+    ws: &mut S,
+    venue: &Venue,
+    subscribed: &mut BTreeSet<Symbol>,
+    symbol_map: &mut HashMap<String, Symbol>,
+    desired: &BTreeSet<Symbol>,
+    req_id: &mut u64,
+) -> Result<(), ()>
+where
+    S: Sink<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
+{
+    let (to_add, to_remove) = diff_symbol_sets(subscribed, desired);
+    if !to_remove.is_empty() {
+        for sym in &to_remove {
+            subscribed.remove(sym);
+            symbol_map.remove(&BinanceFuturesSource::binance_symbol(sym));
+        }
+        for chunk in to_remove.chunks(SYMBOLS_PER_CONTROL_FRAME) {
+            *req_id += 1;
+            let frame = BinanceFuturesSource::control_message("UNSUBSCRIBE", chunk, *req_id);
+            if let Err(err) = ws.send(Message::Text(frame)).await {
+                warn!("binance futures ws unsubscribe send failed for venue={venue} err={err}");
+                return Err(());
+            }
+        }
+    }
+    if !to_add.is_empty() {
+        for sym in &to_add {
+            subscribed.insert(sym.clone());
+            symbol_map.insert(BinanceFuturesSource::binance_symbol(sym), sym.clone());
+        }
+        for chunk in to_add.chunks(SYMBOLS_PER_CONTROL_FRAME) {
+            *req_id += 1;
+            let frame = BinanceFuturesSource::control_message("SUBSCRIBE", chunk, *req_id);
+            if let Err(err) = ws.send(Message::Text(frame)).await {
+                warn!("binance futures ws subscribe send failed for venue={venue} err={err}");
+                return Err(());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn drive_ws_stream<S>(
     ws: &mut S,
     venue: &Venue,
-    symbol_map: &HashMap<String, Symbol>,
+    subscribed: &mut BTreeSet<Symbol>,
+    desired: &mut BTreeSet<Symbol>,
+    sub_updates: &mut BoxTopicStream<VenueSubscription>,
     bus: &TopicBus,
     ping_interval: Duration,
     idle_timeout: Duration,
-) where
+) -> WsExitReason
+where
     S: Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>>
         + Sink<Message, Error = tokio_tungstenite::tungstenite::Error>
         + Unpin,
 {
+    let mut symbol_map = BinanceFuturesSource::symbol_map_for(subscribed.iter());
+    let mut req_id: u64 = 0;
+
+    // 建连握手期间若目标集发生变化（或超出首帧 URL 上限），立即补齐增量订阅/退订。
+    drain_latest_desired(sub_updates, desired);
+    if desired.is_empty() {
+        let _ = ws.send(Message::Close(None)).await;
+        return WsExitReason::IdleParked;
+    }
+    if subscribed != desired
+        && apply_binance_diff(ws, venue, subscribed, &mut symbol_map, desired, &mut req_id)
+            .await
+            .is_err()
+    {
+        return WsExitReason::Disconnected;
+    }
+
     let mut ping = tokio::time::interval(ping_interval);
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     ping.tick().await;
@@ -161,34 +312,53 @@ async fn drive_ws_stream<S>(
 
     loop {
         tokio::select! {
+            update = sub_updates.next() => {
+                match update {
+                    Some((_, latest)) => {
+                        *desired = (*latest.symbols).clone();
+                        drain_latest_desired(sub_updates, desired);
+                        if desired.is_empty() {
+                            let _ = ws.send(Message::Close(None)).await;
+                            return WsExitReason::IdleParked;
+                        }
+                        if apply_binance_diff(ws, venue, subscribed, &mut symbol_map, desired, &mut req_id)
+                            .await
+                            .is_err()
+                        {
+                            return WsExitReason::Disconnected;
+                        }
+                    }
+                    None => return WsExitReason::BusClosed,
+                }
+            }
             _ = ping.tick() => {
                 match tokio::time::timeout(PING_SEND_TIMEOUT, ws.send(Message::Ping(Vec::new()))).await {
                     Ok(Ok(())) => {}
                     Ok(Err(err)) => {
                         warn!("binance futures ws ping failed for venue={venue} err={err}");
-                        break;
+                        return WsExitReason::Disconnected;
                     }
                     Err(_) => {
                         warn!("binance futures ws ping send timed out for venue={venue}");
-                        break;
+                        return WsExitReason::Disconnected;
                     }
                 }
             }
             _ = &mut idle_sleep => {
                 warn!("binance futures ws idle timeout for venue={venue}, no message in {idle_timeout:?}");
-                break;
+                return WsExitReason::Disconnected;
             }
             msg = ws.next() => {
                 let msg = match msg {
                     Some(Ok(msg)) => msg,
                     Some(Err(err)) => {
                         warn!("binance futures ws error for venue={venue} err={err}");
-                        break;
+                        return WsExitReason::Disconnected;
                     }
-                    None => break,
+                    None => return WsExitReason::Disconnected,
                 };
                 if matches!(msg, Message::Close(_)) {
-                    break;
+                    return WsExitReason::Disconnected;
                 }
                 idle_sleep.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
                 let Message::Text(text) = msg else {
@@ -198,12 +368,12 @@ async fn drive_ws_stream<S>(
                     continue;
                 };
                 if stream.stream.ends_with("@bookTicker") {
-                    let Some((symbol, quote)) = parse_book_ticker(&text, symbol_map) else {
+                    let Some((symbol, quote)) = parse_book_ticker(&text, &symbol_map) else {
                         continue;
                     };
                     bus.publish(Topic::quote(venue.clone(), symbol), quote);
                 } else if stream.stream.ends_with("@depth20@100ms") {
-                    let Some((symbol, book)) = parse_partial_depth(&text, symbol_map) else {
+                    let Some((symbol, book)) = parse_partial_depth(&text, &symbol_map) else {
                         continue;
                     };
                     bus.publish(Topic::order_book(venue.clone(), symbol), book);
@@ -258,7 +428,7 @@ fn parse_book_ticker(text: &str, symbol_map: &HashMap<String, Symbol>) -> Option
     };
     let payload = envelope.data;
     let Some(symbol) = symbol_map.get(&payload.s) else {
-        warn!("binance futures book ticker for unknown symbol: {}", payload.s);
+        debug!("ignoring binance futures book ticker for unsubscribed symbol: {}", payload.s);
         return None;
     };
 
@@ -301,14 +471,14 @@ fn parse_partial_depth(text: &str, symbol_map: &HashMap<String, Symbol>) -> Opti
     Some((symbol, OrderBookLevels { bids: Arc::new(bids), asks: Arc::new(asks), ts_ms: now_ms() }))
 }
 
-/// 币安 U 本位永续的公开 K 线 / 24h 行情 REST 客户端，不需要签名。
-pub struct BinanceFuturesKlineClient {
+/// 币安 U 本位永续的公开行情 REST 客户端（K 线 / 24h 成交额 / 多档订单簿），不需要签名。
+pub struct BinanceFuturesMarketClient {
     venue: Venue,
     host: &'static str,
     http: reqwest::Client,
 }
 
-impl BinanceFuturesKlineClient {
+impl BinanceFuturesMarketClient {
     pub fn new(venue: Venue, testnet: bool, proxy: Option<&str>) -> anyhow::Result<Self> {
         let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(10));
         if let Some(proxy) = proxy {
@@ -324,16 +494,32 @@ impl BinanceFuturesKlineClient {
         let resp = self
             .http
             .get(format!("{}{path}", self.host))
+            .header(reqwest::header::ACCEPT_ENCODING, "gzip")
             .query(query)
             .send()
             .await
             .with_context(|| format!("binance futures request {path} failed"))?;
-        resp.text().await.context("failed to read binance futures response body")
+        crate::net::read_http_text(resp)
+            .await
+            .context("failed to read binance futures response body")
+    }
+}
+
+/// 币安合约 `GET /fapi/v1/depth` 只接受固定档位参数：`5, 10, 20, 50, 100, 500, 1000`。
+fn binance_depth_bucket(limit: usize) -> usize {
+    match limit {
+        0..=5 => 5,
+        6..=10 => 10,
+        11..=20 => 20,
+        21..=50 => 50,
+        51..=100 => 100,
+        101..=500 => 500,
+        _ => 1000,
     }
 }
 
 #[async_trait]
-impl KlineProvider for BinanceFuturesKlineClient {
+impl MarketDataProvider for BinanceFuturesMarketClient {
     fn venue(&self) -> Venue {
         self.venue.clone()
     }
@@ -391,6 +577,45 @@ impl KlineProvider for BinanceFuturesKlineClient {
         let text = self.public_get("/fapi/v1/ticker/24hr", &query).await?;
         parse_quote_volume(&text)
     }
+
+    async fn fetch_order_book(&self, symbol: &Symbol, limit: usize) -> anyhow::Result<OrderBookLevels> {
+        let capped = limit.max(1);
+        let bucket = binance_depth_bucket(capped);
+        let query = [
+            ("symbol", BinanceFuturesSource::binance_symbol(symbol)),
+            ("limit", bucket.to_string()),
+        ];
+        let text = self.public_get("/fapi/v1/depth", &query).await?;
+        parse_rest_order_book(&text, capped, now_ms())
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct RestDepthResponse {
+    #[serde(rename = "E", default)]
+    event_time_ms: Option<u64>,
+    #[serde(default)]
+    bids: Vec<[String; 2]>,
+    #[serde(default)]
+    asks: Vec<[String; 2]>,
+}
+
+fn parse_rest_order_book(text: &str, limit: usize, fallback_ts_ms: u64) -> anyhow::Result<OrderBookLevels> {
+    if let Ok(err) = serde_json::from_str::<RestErrorResponse>(text) {
+        anyhow::bail!("binance futures depth error {}: {}", err.code, err.msg);
+    }
+    let resp: RestDepthResponse =
+        serde_json::from_str(text).with_context(|| format!("failed to parse binance futures depth: {text}"))?;
+    let parse_level = |[p, q]: [String; 2]| -> Option<(Decimal, Decimal)> {
+        Some((p.trim().parse().ok()?, q.trim().parse().ok()?))
+    };
+    let ts_ms = resp.event_time_ms.filter(|&t| t > 0).unwrap_or(fallback_ts_ms);
+    Ok(OrderBookLevels::from_raw_levels(
+        resp.bids.into_iter().filter_map(parse_level),
+        resp.asks.into_iter().filter_map(parse_level),
+        limit,
+        ts_ms,
+    ))
 }
 
 #[derive(Debug, Deserialize)]
@@ -631,15 +856,20 @@ mod tests {
         let (sent_tx, mut sent_rx) = tokio::sync::mpsc::unbounded_channel();
         let mut ws = FakeWs { rx: in_rx, sent_tx };
         let venue = Venue::new("binance_futures");
-        let map = map_with(Symbol::new("BTC", "USDT"));
+        let btc = Symbol::new("BTC", "USDT");
+        let mut subscribed = BTreeSet::from([btc.clone()]);
+        let mut desired = BTreeSet::from([btc]);
         let bus = TopicBus::new();
+        let mut sub_updates = bus.subscribe::<VenueSubscription>(Topic::venue_subscription(venue.clone()));
 
-        tokio::time::timeout(
+        let reason = tokio::time::timeout(
             Duration::from_millis(500),
             drive_ws_stream(
                 &mut ws,
                 &venue,
-                &map,
+                &mut subscribed,
+                &mut desired,
+                &mut sub_updates,
                 &bus,
                 Duration::from_millis(20),
                 Duration::from_millis(70),
@@ -647,6 +877,7 @@ mod tests {
         )
         .await
         .expect("idle timeout should break loop even while pings fire");
+        assert_eq!(reason, WsExitReason::Disconnected);
 
         let mut pings = 0;
         while let Ok(msg) = sent_rx.try_recv() {
@@ -664,8 +895,10 @@ mod tests {
         let mut ws = FakeWs { rx: in_rx, sent_tx };
         let venue = Venue::new("binance_futures");
         let symbol = Symbol::new("BTC", "USDT");
-        let map = map_with(symbol.clone());
+        let mut subscribed = BTreeSet::from([symbol.clone()]);
+        let mut desired = BTreeSet::from([symbol.clone()]);
         let bus = TopicBus::new();
+        let mut sub_updates = bus.subscribe::<VenueSubscription>(Topic::venue_subscription(venue.clone()));
         let mut sub = bus.subscribe::<Quote>(Topic::quote(venue.clone(), symbol));
 
         let responder = tokio::spawn(async move {
@@ -679,12 +912,14 @@ mod tests {
             in_tx.send(Ok(Message::Close(None))).unwrap();
         });
 
-        tokio::time::timeout(
+        let reason = tokio::time::timeout(
             Duration::from_millis(500),
             drive_ws_stream(
                 &mut ws,
                 &venue,
-                &map,
+                &mut subscribed,
+                &mut desired,
+                &mut sub_updates,
                 &bus,
                 Duration::from_millis(25),
                 Duration::from_millis(60),
@@ -692,6 +927,7 @@ mod tests {
         )
         .await
         .expect("stream should close cleanly after quote");
+        assert_eq!(reason, WsExitReason::Disconnected);
         responder.await.unwrap();
 
         let (_, quote) = tokio::time::timeout(Duration::from_millis(100), sub.next())
@@ -699,5 +935,110 @@ mod tests {
             .expect("timed out waiting for quote")
             .expect("quote should be published after surviving past idle_timeout");
         assert_eq!(quote.bid, Decimal::from(100));
+    }
+
+    #[tokio::test]
+    async fn drive_ws_stream_dynamically_subscribes_unsubscribes_and_parks_when_empty() {
+        let (in_tx, in_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (sent_tx, mut sent_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut ws = FakeWs { rx: in_rx, sent_tx };
+        let venue = Venue::new("binance_futures");
+        let btc = Symbol::new("BTC", "USDT");
+        let pepe = Symbol::new("1000PEPE", "USDT");
+
+        let mut subscribed = BTreeSet::from([btc.clone()]);
+        let mut desired = BTreeSet::from([btc.clone()]);
+        let bus = Arc::new(TopicBus::new());
+        let mut sub_updates = bus.subscribe::<VenueSubscription>(Topic::venue_subscription(venue.clone()));
+        let mut pepe_books = bus.subscribe::<OrderBookLevels>(Topic::order_book(venue.clone(), pepe.clone()));
+        let mut btc_quotes = bus.subscribe::<Quote>(Topic::quote(venue.clone(), btc.clone()));
+
+        let bus_driver = bus.clone();
+        let venue_driver = venue.clone();
+        let pepe_driver = pepe.clone();
+        let controller_task = tokio::spawn(async move {
+            // 1) 在线切换到仅订 PEPE（同时触发 UNSUBSCRIBE BTC + SUBSCRIBE 1000PEPE）
+            bus_driver.publish(
+                Topic::venue_subscription(venue_driver.clone()),
+                VenueSubscription::from_symbols([pepe_driver.clone()]),
+            );
+
+            let unsub_frame = match sent_rx.recv().await.unwrap() {
+                Message::Text(t) => serde_json::from_str::<serde_json::Value>(&t).unwrap(),
+                other => panic!("expected unsubscribe text frame, got {other:?}"),
+            };
+            assert_eq!(unsub_frame["method"], "UNSUBSCRIBE");
+            assert_eq!(
+                unsub_frame["params"],
+                serde_json::json!(["btcusdt@bookTicker", "btcusdt@depth20@100ms"])
+            );
+
+            let sub_frame = match sent_rx.recv().await.unwrap() {
+                Message::Text(t) => serde_json::from_str::<serde_json::Value>(&t).unwrap(),
+                other => panic!("expected subscribe text frame, got {other:?}"),
+            };
+            assert_eq!(sub_frame["method"], "SUBSCRIBE");
+            assert_eq!(
+                sub_frame["params"],
+                serde_json::json!(["1000pepeusdt@bookTicker", "1000pepeusdt@depth20@100ms"])
+            );
+
+            // 模拟收到确认帧、已退订 BTC 的残留帧（应被丢弃）以及新订 PEPE 的深度帧
+            in_tx.send(Ok(Message::Text(r#"{"result":null,"id":2}"#.to_string()))).unwrap();
+            in_tx
+                .send(Ok(Message::Text(
+                    r#"{"stream":"btcusdt@bookTicker","data":{"s":"BTCUSDT","b":"100","B":"1","a":"101","A":"2"}}"#
+                        .to_string(),
+                )))
+                .unwrap();
+            in_tx
+                .send(Ok(Message::Text(
+                    r#"{"stream":"1000pepeusdt@depth20@100ms","data":{"s":"1000PEPEUSDT","b":[["0.012","10"]],"a":[["0.013","20"]]}}"#
+                        .to_string(),
+                )))
+                .unwrap();
+
+            let (_, book) = tokio::time::timeout(Duration::from_millis(200), pepe_books.next())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(book.bids[0].0, "0.012".parse::<Decimal>().unwrap());
+
+            // 2) 目标集合清空为 {}：主动发 Close 帧并优雅挂起
+            bus_driver.publish(
+                Topic::venue_subscription(venue_driver),
+                VenueSubscription::default(),
+            );
+            let close_msg = sent_rx.recv().await.unwrap();
+            assert!(matches!(close_msg, Message::Close(_)));
+        });
+
+        let reason = tokio::time::timeout(
+            Duration::from_secs(1),
+            drive_ws_stream(
+                &mut ws,
+                &venue,
+                &mut subscribed,
+                &mut desired,
+                &mut sub_updates,
+                &bus,
+                Duration::from_secs(20),
+                Duration::from_secs(60),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reason, WsExitReason::IdleParked);
+        controller_task.await.unwrap();
+        assert!(btc_quotes.next().now_or_never().is_none(), "unsubscribed BTC quote must be dropped");
+    }
+
+    #[test]
+    fn parses_rest_order_book_sorted_and_truncated() {
+        let depth = r#"{"E":1700000001234,"bids":[["0.0124","100"],["0.0125","200"]],"asks":[["0.0127","50"],["0.0126","80"]]}"#;
+        let book = parse_rest_order_book(depth, 1, 999).unwrap();
+        assert_eq!(book.ts_ms, 1_700_000_001_234);
+        assert_eq!(book.bids.as_ref(), &vec![("0.0125".parse().unwrap(), Decimal::from(200))]);
+        assert_eq!(book.asks.as_ref(), &vec![("0.0126".parse().unwrap(), Decimal::from(80))]);
     }
 }

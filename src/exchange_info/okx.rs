@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
@@ -7,8 +6,6 @@ use async_trait::async_trait;
 use rust_decimal::Decimal;
 use serde::Deserialize;
 
-use crate::market_data::now_ms;
-use crate::market_data::orderbook::OrderBookLevels;
 use crate::types::{Symbol, Venue};
 
 use super::types::{
@@ -49,7 +46,7 @@ impl OkxExchangeInfoProvider {
             .send()
             .await
             .with_context(|| format!("okx request {path} failed"))?;
-        super::read_http_text(resp)
+        crate::net::read_http_text(resp)
             .await
             .context("failed to read okx response body")
     }
@@ -175,16 +172,6 @@ impl PerpMarketProvider for OkxExchangeInfoProvider {
             self.public_get("/api/v5/market/tickers", &swap_q),
         )?;
         parse_perpetual_market_snapshots(&inst_text, &mark_text, &idx_text, &ticker_text)
-    }
-
-    async fn fetch_perp_order_book(&self, symbol: &Symbol, limit: usize) -> anyhow::Result<OrderBookLevels> {
-        let sz = limit.clamp(1, 400);
-        let query = [
-            ("instId", okx_swap_inst_id(symbol)),
-            ("sz", sz.to_string()),
-        ];
-        let text = self.public_get("/api/v5/market/books", &query).await?;
-        parse_perp_order_book(&text, sz, now_ms())
     }
 }
 
@@ -476,51 +463,6 @@ fn parse_perpetual_market_snapshots(
     Ok(out)
 }
 
-#[derive(Debug, Deserialize)]
-struct OkxBookEntry {
-    #[serde(default)]
-    asks: Vec<Vec<String>>,
-    #[serde(default)]
-    bids: Vec<Vec<String>>,
-    #[serde(default)]
-    ts: String,
-}
-
-fn parse_perp_order_book(text: &str, limit: usize, fallback_ts_ms: u64) -> anyhow::Result<OrderBookLevels> {
-    let entries: Vec<OkxBookEntry> = parse_okx_data(text, "books")?;
-    let entry = entries.into_iter().next().context("okx books response has empty data")?;
-    let mut bids: Vec<(Decimal, Decimal)> = entry
-        .bids
-        .into_iter()
-        .filter_map(|row| {
-            let px = opt_decimal(row.first()?).filter(|v| *v > Decimal::ZERO)?;
-            let qty = opt_decimal(row.get(1)?).filter(|v| *v > Decimal::ZERO)?;
-            Some((px, qty))
-        })
-        .collect();
-    bids.sort_by(|a, b| b.0.cmp(&a.0));
-    bids.truncate(limit);
-
-    let mut asks: Vec<(Decimal, Decimal)> = entry
-        .asks
-        .into_iter()
-        .filter_map(|row| {
-            let px = opt_decimal(row.first()?).filter(|v| *v > Decimal::ZERO)?;
-            let qty = opt_decimal(row.get(1)?).filter(|v| *v > Decimal::ZERO)?;
-            Some((px, qty))
-        })
-        .collect();
-    asks.sort_by(|a, b| a.0.cmp(&b.0));
-    asks.truncate(limit);
-
-    let ts_ms = entry.ts.parse::<u64>().ok().filter(|&t| t > 0).unwrap_or(fallback_ts_ms);
-    Ok(OrderBookLevels {
-        bids: Arc::new(bids),
-        asks: Arc::new(asks),
-        ts_ms,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -620,15 +562,5 @@ mod tests {
         assert_eq!(s.quote_volume_24h, d("1000000"));
         assert_eq!(s.spec.qty_unit, Decimal::from(10_000_000));
         assert_eq!(s.min_notional_usdt, d("125"));
-
-        let books = r#"{"code":"0","msg":"","data":[{
-            "asks":[["0.0000126","5","0","2"]],
-            "bids":[["0.0000124","8","0","3"]],
-            "ts":"1700000000999"
-        }]}"#;
-        let book = parse_perp_order_book(books, 20, 0).unwrap();
-        assert_eq!(book.ts_ms, 1_700_000_000_999);
-        assert_eq!(book.bids.as_ref(), &vec![(d("0.0000124"), d("8"))]);
-        assert_eq!(book.asks.as_ref(), &vec![(d("0.0000126"), d("5"))]);
     }
 }

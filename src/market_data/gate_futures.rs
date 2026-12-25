@@ -1,10 +1,12 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
 use async_trait::async_trait;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{FutureExt, Sink, SinkExt, Stream, StreamExt};
 use log::{debug, warn};
 use rust_decimal::Decimal;
 use serde::Deserialize;
@@ -13,13 +15,14 @@ use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
-use crate::market_data::orderbook::LocalOrderBook;
+use crate::market_data::orderbook::{LocalOrderBook, OrderBookLevels};
 use crate::net::connect_tcp;
-use crate::topic::{Topic, TopicBus};
-use crate::types::{Quote, Symbol, Venue};
+use crate::topic::{BoxTopicStream, Topic, TopicBus};
+use crate::types::{Quote, Symbol, Venue, VenueSubscription, diff_symbol_sets};
 
 use super::{
-    Kline, KlineInterval, KlineProvider, MarketDataSource, RANGE_MAX_PAGES, closed_klines, closed_klines_in_range, now_ms,
+    Kline, KlineInterval, MarketDataProvider, MarketDataSource, RANGE_MAX_PAGES, closed_klines,
+    closed_klines_in_range, now_ms,
 };
 
 const WS_HOST: &str = "fx-ws.gateio.ws";
@@ -37,6 +40,15 @@ const CANDLESTICK_LIMIT_MAX: usize = 2000;
 const ORDER_BOOK_RESYNC_INTERVAL: Duration = Duration::from_secs(20 * 60);
 /// `futures.order_book_update` 订阅深度档位(Gate 文档里非现货频道上限 100)。
 const ORDER_BOOK_DEPTH_LIMIT: &str = "100";
+
+type BoxSnapshotFuture = Pin<Box<dyn Future<Output = anyhow::Result<OrderBookSnapshot>> + Send>>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WsExitReason {
+    Disconnected,
+    IdleParked,
+    BusClosed,
+}
 
 fn candlestick_interval(interval: KlineInterval) -> &'static str {
     match interval {
@@ -69,35 +81,47 @@ impl GateFuturesSource {
         Ok(Self { venue, symbols, proxy, http })
     }
 
-    fn symbol_map(&self) -> HashMap<String, Symbol> {
-        self.symbols.iter().map(|s| (gate_contract(s), s.clone())).collect()
+    fn symbol_map_for<'a>(symbols: impl IntoIterator<Item = &'a Symbol>) -> HashMap<String, Symbol> {
+        symbols
+            .into_iter()
+            .map(|s| (gate_contract(s), s.clone()))
+            .collect()
     }
 
-    fn book_ticker_subscribe_message(&self) -> String {
-        let contracts: Vec<String> = self.symbols.iter().map(gate_contract).collect();
+    fn book_ticker_control_message(event: &str, symbols: &[Symbol]) -> String {
+        let contracts: Vec<String> = symbols.iter().map(gate_contract).collect();
         let time_secs = now_ms() / 1000;
         serde_json::json!({
             "time": time_secs,
             "channel": "futures.book_ticker",
-            "event": "subscribe",
+            "event": event,
             "payload": contracts,
         })
         .to_string()
     }
 
-    /// `futures.order_book_update` 的订阅 payload 是单个合约(`[contract,
-    /// interval, limit]`)，不像 `book_ticker` 那样能把所有合约塞进一条消息，
-    /// 所以每个 symbol 要单独发一条订阅帧。
-    fn order_book_subscribe_message(symbol: &Symbol) -> String {
+    #[cfg(test)]
+    fn book_ticker_subscribe_message(&self) -> String {
+        Self::book_ticker_control_message("subscribe", &self.symbols)
+    }
+
+    /// `futures.order_book_update` 的订阅/退订 payload 是单个合约(`[contract,
+    /// interval, limit]`)，每个 symbol 单独发一条控制帧。
+    fn order_book_control_message(event: &str, symbol: &Symbol) -> String {
         let contract = gate_contract(symbol);
         let time_secs = now_ms() / 1000;
         serde_json::json!({
             "time": time_secs,
             "channel": "futures.order_book_update",
-            "event": "subscribe",
+            "event": event,
             "payload": [contract, "100ms", ORDER_BOOK_DEPTH_LIMIT],
         })
         .to_string()
+    }
+
+    #[cfg(test)]
+    fn order_book_subscribe_message(symbol: &Symbol) -> String {
+        Self::order_book_control_message("subscribe", symbol)
     }
 
     /// 建连:先拿到 TCP 流(直连或经代理隧道),再在其上做 TLS + WebSocket 握手。
@@ -124,11 +148,25 @@ impl MarketDataSource for GateFuturesSource {
     }
 
     fn spawn(self: Box<Self>, bus: Arc<TopicBus>) -> JoinHandle<()> {
+        let mut sub_updates =
+            bus.subscribe::<VenueSubscription>(Topic::venue_subscription(self.venue.clone()));
+        let mut desired: BTreeSet<Symbol> = self.symbols.iter().cloned().collect();
+
         tokio::spawn(async move {
-            let symbol_map = self.symbol_map();
             let mut backoff = MIN_BACKOFF;
 
-            'reconnect: loop {
+            loop {
+                drain_latest_desired(&mut sub_updates, &mut desired);
+                while desired.is_empty() {
+                    match sub_updates.next().await {
+                        Some((_, update)) => {
+                            desired = (*update.symbols).clone();
+                            drain_latest_desired(&mut sub_updates, &mut desired);
+                        }
+                        None => return,
+                    }
+                }
+
                 let mut ws = match self.connect().await {
                     Ok(ws) => ws,
                     Err(err) => {
@@ -142,131 +180,36 @@ impl MarketDataSource for GateFuturesSource {
                     }
                 };
 
-                if let Err(err) = ws.send(Message::Text(self.book_ticker_subscribe_message())).await {
-                    warn!(
-                        "gate futures ws subscribe failed for venue={} err={err}, retrying in {:?}",
-                        self.venue, backoff
-                    );
-                    tokio::time::sleep(backoff).await;
-                    backoff = (backoff * 2).min(MAX_BACKOFF);
-                    continue;
-                }
-
-                for symbol in &self.symbols {
-                    let msg = Self::order_book_subscribe_message(symbol);
-                    if let Err(err) = ws.send(Message::Text(msg)).await {
-                        warn!(
-                            "gate futures ws order book subscribe failed for venue={} symbol={symbol} err={err}, retrying in {:?}",
-                            self.venue, backoff
-                        );
-                        tokio::time::sleep(backoff).await;
-                        backoff = (backoff * 2).min(MAX_BACKOFF);
-                        continue 'reconnect;
-                    }
-                }
-
                 debug!("gate futures ws connected for venue={}", self.venue);
                 backoff = MIN_BACKOFF;
 
-                let mut books: HashMap<Symbol, LocalOrderBook> = HashMap::new();
-                let mut sync: HashMap<Symbol, DepthSync> =
-                    symbol_map.values().map(|s| (s.clone(), DepthSync::Buffering(Vec::new()))).collect();
-
-                // 每个 symbol 并发拉一次 REST 快照(`with_id=true`)，期间到达的增量
-                // 先缓冲在 `DepthSync::Buffering` 里，快照回来后按 `U`/`u` 续号
-                // 校验重放缓冲(算法和 `binance.rs` 的 `apply_snapshot` 完全一致)。
-                let (snapshot_tx, mut snapshot_rx) = mpsc::unbounded_channel();
-                for symbol in symbol_map.values().cloned().collect::<Vec<_>>() {
-                    let tx = snapshot_tx.clone();
-                    let http = self.http.clone();
-                    let contract = gate_contract(&symbol);
-                    tokio::spawn(async move {
-                        let result = fetch_order_book_snapshot(&http, &contract).await;
-                        let _ = tx.send((symbol, result));
-                    });
-                }
-                drop(snapshot_tx);
-
-                let mut resync_timer = tokio::time::interval(ORDER_BOOK_RESYNC_INTERVAL);
-                resync_timer.tick().await;
-
-                loop {
-                    tokio::select! {
-                        _ = resync_timer.tick() => {
-                            debug!("gate futures ws periodic orderbook resync for venue={}, reconnecting", self.venue);
-                            break;
-                        }
-                        snapshot = snapshot_rx.recv() => {
-                            let Some((symbol, result)) = snapshot else { continue; };
-                            match result {
-                                Ok(snap) => {
-                                    if !apply_snapshot(&symbol, snap, &mut books, &mut sync) {
-                                        warn!(
-                                            "gate futures order book snapshot/buffer gap for venue={} symbol={symbol}, reconnecting to resync",
-                                            self.venue
-                                        );
-                                        break;
-                                    }
-                                    if let Some(book) = books.get(&symbol) {
-                                        bus.publish(Topic::order_book(self.venue.clone(), symbol.clone()), book.snapshot(now_ms()));
-                                    }
-                                }
-                                Err(err) => {
-                                    warn!(
-                                        "gate futures order book snapshot fetch failed for venue={} symbol={symbol} err={err:#}, reconnecting to resync",
-                                        self.venue
-                                    );
-                                    break;
-                                }
-                            }
-                        }
-                        msg = ws.next() => {
-                            let msg = match msg {
-                                Some(Ok(msg)) => msg,
-                                Some(Err(err)) => {
-                                    warn!("gate futures ws error for venue={} err={err}", self.venue);
-                                    break;
-                                }
-                                None => break,
-                            };
-                            let Message::Text(text) = msg else {
-                                continue;
-                            };
-                            match classify_message(&text) {
-                                Some(GateChannel::BookTicker) => {
-                                    if let Some((symbol, quote)) = parse_book_ticker_message(&text, &symbol_map) {
-                                        bus.publish(Topic::quote(self.venue.clone(), symbol), quote);
-                                    }
-                                }
-                                Some(GateChannel::OrderBookUpdate) => {
-                                    let Some((symbol, update)) = parse_order_book_update(&text, &symbol_map) else {
-                                        continue;
-                                    };
-                                    match sync.get_mut(&symbol) {
-                                        Some(DepthSync::Buffering(buffer)) => buffer.push(update),
-                                        Some(DepthSync::Synced { last_u }) => {
-                                            if update.u <= *last_u {
-                                                continue;
-                                            }
-                                            if update.first_update_id != *last_u + 1 {
-                                                warn!(
-                                                    "gate futures order book update gap for venue={} symbol={symbol}, reconnecting to resync",
-                                                    self.venue
-                                                );
-                                                break;
-                                            }
-                                            let book = books.entry(symbol.clone()).or_default();
-                                            apply_levels(book, &update.b, &update.a);
-                                            *last_u = update.u;
-                                            bus.publish(Topic::order_book(self.venue.clone(), symbol), book.snapshot(now_ms()));
-                                        }
-                                        None => {}
-                                    }
-                                }
-                                None => {}
-                            }
-                        }
+                let http = self.http.clone();
+                let mut subscribed = BTreeSet::new();
+                match drive_ws_stream(
+                    &mut ws,
+                    &self.venue,
+                    &mut subscribed,
+                    &mut desired,
+                    &mut sub_updates,
+                    &bus,
+                    ORDER_BOOK_RESYNC_INTERVAL,
+                    move |symbol| {
+                        let http = http.clone();
+                        let contract = gate_contract(&symbol);
+                        Box::pin(async move { fetch_order_book_snapshot(&http, &contract).await })
+                    },
+                )
+                .await
+                {
+                    WsExitReason::BusClosed => return,
+                    WsExitReason::IdleParked => {
+                        debug!(
+                            "gate futures ws parked (0 active symbols) for venue={}",
+                            self.venue
+                        );
+                        continue;
                     }
+                    WsExitReason::Disconnected => {}
                 }
 
                 warn!(
@@ -275,10 +218,255 @@ impl MarketDataSource for GateFuturesSource {
                 );
                 tokio::time::sleep(backoff).await;
                 backoff = (backoff * 2).min(MAX_BACKOFF);
-                continue 'reconnect;
             }
         })
     }
+}
+
+fn drain_latest_desired(
+    sub_updates: &mut BoxTopicStream<VenueSubscription>,
+    desired: &mut BTreeSet<Symbol>,
+) {
+    while let Some(Some((_, update))) = sub_updates.next().now_or_never() {
+        *desired = (*update.symbols).clone();
+    }
+}
+
+struct GateStreamState {
+    subscribed: BTreeSet<Symbol>,
+    symbol_map: HashMap<String, Symbol>,
+    books: HashMap<Symbol, LocalOrderBook>,
+    sync: HashMap<Symbol, DepthSync>,
+    /// 单调递增的合约订阅代数，隔离快速退订/重订期间迟到的异步 REST 快照。
+    gens: HashMap<Symbol, u64>,
+    next_gen: u64,
+}
+
+impl GateStreamState {
+    fn new(initial: &BTreeSet<Symbol>) -> Self {
+        Self {
+            subscribed: initial.clone(),
+            symbol_map: GateFuturesSource::symbol_map_for(initial.iter()),
+            books: HashMap::new(),
+            sync: HashMap::new(),
+            gens: HashMap::new(),
+            next_gen: 0,
+        }
+    }
+}
+
+async fn apply_gate_diff<S, F>(
+    ws: &mut S,
+    venue: &Venue,
+    state: &mut GateStreamState,
+    desired: &BTreeSet<Symbol>,
+    snapshot_tx: &mpsc::UnboundedSender<(Symbol, u64, anyhow::Result<OrderBookSnapshot>)>,
+    fetch_snap: &F,
+) -> Result<(), ()>
+where
+    S: Sink<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
+    F: Fn(Symbol) -> BoxSnapshotFuture,
+{
+    let (to_add, to_remove) = diff_symbol_sets(&state.subscribed, desired);
+    if !to_remove.is_empty() {
+        for sym in &to_remove {
+            state.subscribed.remove(sym);
+            state.symbol_map.remove(&gate_contract(sym));
+            state.books.remove(sym);
+            state.sync.remove(sym);
+            state.gens.remove(sym);
+        }
+        let bt_unsub = GateFuturesSource::book_ticker_control_message("unsubscribe", &to_remove);
+        if let Err(err) = ws.send(Message::Text(bt_unsub)).await {
+            warn!("gate futures ws book_ticker unsubscribe failed for venue={venue} err={err}");
+            return Err(());
+        }
+        for sym in &to_remove {
+            let ob_unsub = GateFuturesSource::order_book_control_message("unsubscribe", sym);
+            if let Err(err) = ws.send(Message::Text(ob_unsub)).await {
+                warn!("gate futures ws order_book unsubscribe failed for venue={venue} symbol={sym} err={err}");
+                return Err(());
+            }
+        }
+    }
+    if !to_add.is_empty() {
+        let mut added_with_gen = Vec::with_capacity(to_add.len());
+        for sym in &to_add {
+            state.next_gen += 1;
+            let sub_gen = state.next_gen;
+            state.subscribed.insert(sym.clone());
+            state.symbol_map.insert(gate_contract(sym), sym.clone());
+            state.books.remove(sym);
+            state.sync.insert(sym.clone(), DepthSync::Buffering(Vec::new()));
+            state.gens.insert(sym.clone(), sub_gen);
+            added_with_gen.push((sym.clone(), sub_gen));
+        }
+
+        let bt_sub = GateFuturesSource::book_ticker_control_message("subscribe", &to_add);
+        if let Err(err) = ws.send(Message::Text(bt_sub)).await {
+            warn!("gate futures ws book_ticker subscribe failed for venue={venue} err={err}");
+            return Err(());
+        }
+        for (sym, sub_gen) in added_with_gen {
+            let ob_sub = GateFuturesSource::order_book_control_message("subscribe", &sym);
+            if let Err(err) = ws.send(Message::Text(ob_sub)).await {
+                warn!("gate futures ws order_book subscribe failed for venue={venue} symbol={sym} err={err}");
+                return Err(());
+            }
+            let tx = snapshot_tx.clone();
+            let fut = fetch_snap(sym.clone());
+            tokio::spawn(async move {
+                let result = fut.await;
+                let _ = tx.send((sym, sub_gen, result));
+            });
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn drive_ws_stream<S, F>(
+    ws: &mut S,
+    venue: &Venue,
+    subscribed: &mut BTreeSet<Symbol>,
+    desired: &mut BTreeSet<Symbol>,
+    sub_updates: &mut BoxTopicStream<VenueSubscription>,
+    bus: &TopicBus,
+    resync_interval: Duration,
+    fetch_snap: F,
+) -> WsExitReason
+where
+    S: Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>>
+        + Sink<Message, Error = tokio_tungstenite::tungstenite::Error>
+        + Unpin,
+    F: Fn(Symbol) -> BoxSnapshotFuture,
+{
+    // 常驻保留 snapshot_tx（不提前 drop），使运行期新订阅的合约随时能异步回填 REST 快照。
+    let (snapshot_tx, mut snapshot_rx) = mpsc::unbounded_channel();
+    let mut state = GateStreamState::new(subscribed);
+
+    drain_latest_desired(sub_updates, desired);
+    if desired.is_empty() {
+        let _ = ws.send(Message::Close(None)).await;
+        return WsExitReason::IdleParked;
+    }
+    if apply_gate_diff(ws, venue, &mut state, desired, &snapshot_tx, &fetch_snap)
+        .await
+        .is_err()
+    {
+        *subscribed = state.subscribed;
+        return WsExitReason::Disconnected;
+    }
+
+    let mut resync_timer = tokio::time::interval(resync_interval);
+    resync_timer.tick().await;
+
+    let reason = loop {
+        tokio::select! {
+            update = sub_updates.next() => {
+                match update {
+                    Some((_, latest)) => {
+                        *desired = (*latest.symbols).clone();
+                        drain_latest_desired(sub_updates, desired);
+                        if desired.is_empty() {
+                            let _ = ws.send(Message::Close(None)).await;
+                            break WsExitReason::IdleParked;
+                        }
+                        if apply_gate_diff(ws, venue, &mut state, desired, &snapshot_tx, &fetch_snap)
+                            .await
+                            .is_err()
+                        {
+                            break WsExitReason::Disconnected;
+                        }
+                    }
+                    None => break WsExitReason::BusClosed,
+                }
+            }
+            _ = resync_timer.tick() => {
+                debug!("gate futures ws periodic orderbook resync for venue={venue}, reconnecting");
+                break WsExitReason::Disconnected;
+            }
+            snapshot = snapshot_rx.recv() => {
+                let Some((symbol, sub_gen, result)) = snapshot else { continue; };
+                // 代数校验：若该合约在此期间已退订（None）或已退订又重订（新代数 != sub_gen），静默丢弃过时结果。
+                if state.gens.get(&symbol).copied() != Some(sub_gen) {
+                    debug!(
+                        "ignoring stale gate futures order book snapshot for venue={venue} symbol={symbol} sub_gen={sub_gen}"
+                    );
+                    continue;
+                }
+                match result {
+                    Ok(snap) => {
+                        if !apply_snapshot(&symbol, snap, &mut state.books, &mut state.sync) {
+                            warn!(
+                                "gate futures order book snapshot/buffer gap for venue={venue} symbol={symbol}, reconnecting to resync"
+                            );
+                            break WsExitReason::Disconnected;
+                        }
+                        if let Some(book) = state.books.get(&symbol) {
+                            bus.publish(Topic::order_book(venue.clone(), symbol.clone()), book.snapshot(now_ms()));
+                        }
+                    }
+                    Err(err) => {
+                        warn!(
+                            "gate futures order book snapshot fetch failed for venue={venue} symbol={symbol} err={err:#}, reconnecting to resync"
+                        );
+                        break WsExitReason::Disconnected;
+                    }
+                }
+            }
+            msg = ws.next() => {
+                let msg = match msg {
+                    Some(Ok(msg)) => msg,
+                    Some(Err(err)) => {
+                        warn!("gate futures ws error for venue={venue} err={err}");
+                        break WsExitReason::Disconnected;
+                    }
+                    None => break WsExitReason::Disconnected,
+                };
+                if matches!(msg, Message::Close(_)) {
+                    break WsExitReason::Disconnected;
+                }
+                let Message::Text(text) = msg else {
+                    continue;
+                };
+                match classify_message(&text) {
+                    Some(GateChannel::BookTicker) => {
+                        if let Some((symbol, quote)) = parse_book_ticker_message(&text, &state.symbol_map) {
+                            bus.publish(Topic::quote(venue.clone(), symbol), quote);
+                        }
+                    }
+                    Some(GateChannel::OrderBookUpdate) => {
+                        let Some((symbol, update)) = parse_order_book_update(&text, &state.symbol_map) else {
+                            continue;
+                        };
+                        match state.sync.get_mut(&symbol) {
+                            Some(DepthSync::Buffering(buffer)) => buffer.push(update),
+                            Some(DepthSync::Synced { last_u }) => {
+                                if update.u <= *last_u {
+                                    continue;
+                                }
+                                if update.first_update_id != *last_u + 1 {
+                                    warn!(
+                                        "gate futures order book update gap for venue={venue} symbol={symbol}, reconnecting to resync"
+                                    );
+                                    break WsExitReason::Disconnected;
+                                }
+                                let book = state.books.entry(symbol.clone()).or_default();
+                                apply_levels(book, &update.b, &update.a);
+                                *last_u = update.u;
+                                bus.publish(Topic::order_book(venue.clone(), symbol), book.snapshot(now_ms()));
+                            }
+                            None => {}
+                        }
+                    }
+                    None => {}
+                }
+            }
+        }
+    };
+    *subscribed = state.subscribed;
+    reason
 }
 
 /// `B`/`A` 是挂单张数，普通合约是 JSON 整数，开了小数张的合约可能是字符串；
@@ -500,13 +688,13 @@ fn apply_snapshot(
     true
 }
 
-/// Gate USDT 本位永续的公开 K 线 / 24h 行情 REST 客户端，不需要签名。
-pub struct GateFuturesKlineClient {
+/// Gate USDT 本位永续的公开行情 REST 客户端（K 线 / 24h 成交额 / 多档订单簿），不需要签名。
+pub struct GateFuturesMarketClient {
     venue: Venue,
     http: reqwest::Client,
 }
 
-impl GateFuturesKlineClient {
+impl GateFuturesMarketClient {
     pub fn new(venue: Venue, proxy: Option<&str>) -> anyhow::Result<Self> {
         let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(10));
         if let Some(proxy) = proxy {
@@ -521,16 +709,19 @@ impl GateFuturesKlineClient {
         let resp = self
             .http
             .get(format!("{REST_HOST}{API_PREFIX}{path}"))
+            .header(reqwest::header::ACCEPT_ENCODING, "gzip")
             .query(query)
             .send()
             .await
             .with_context(|| format!("gate futures request {path} failed"))?;
-        resp.text().await.context("failed to read gate futures response body")
+        crate::net::read_http_text(resp)
+            .await
+            .context("failed to read gate futures response body")
     }
 }
 
 #[async_trait]
-impl KlineProvider for GateFuturesKlineClient {
+impl MarketDataProvider for GateFuturesMarketClient {
     fn venue(&self) -> Venue {
         self.venue.clone()
     }
@@ -587,6 +778,45 @@ impl KlineProvider for GateFuturesKlineClient {
         let text = self.public_get("/futures/usdt/tickers", &query).await?;
         parse_quote_volume(&text)
     }
+
+    async fn fetch_order_book(&self, symbol: &Symbol, limit: usize) -> anyhow::Result<OrderBookLevels> {
+        let capped = limit.clamp(1, 100);
+        let query = [
+            ("contract", gate_contract(symbol)),
+            ("limit", capped.to_string()),
+        ];
+        let text = self.public_get("/futures/usdt/order_book", &query).await?;
+        parse_rest_order_book(&text, capped, now_ms())
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct GateRestOrderBookResponse {
+    #[serde(default)]
+    current: Option<f64>,
+    #[serde(default)]
+    asks: Vec<BookLevel>,
+    #[serde(default)]
+    bids: Vec<BookLevel>,
+}
+
+fn parse_rest_order_book(text: &str, limit: usize, fallback_ts_ms: u64) -> anyhow::Result<OrderBookLevels> {
+    if let Ok(err) = serde_json::from_str::<GateErrorResponse>(text) {
+        anyhow::bail!("gate order_book error {}: {}", err.label, err.message);
+    }
+    let resp: GateRestOrderBookResponse =
+        serde_json::from_str(text).with_context(|| format!("failed to parse gate futures order_book: {text}"))?;
+    let ts_ms = resp
+        .current
+        .filter(|&c| c > 0.0)
+        .map(|c| (c * 1000.0) as u64)
+        .unwrap_or(fallback_ts_ms);
+    Ok(OrderBookLevels::from_raw_levels(
+        resp.bids.into_iter().map(|l| (l.p, l.s)),
+        resp.asks.into_iter().map(|l| (l.p, l.s)),
+        limit,
+        ts_ms,
+    ))
 }
 
 #[derive(Debug, Deserialize)]
@@ -862,5 +1092,189 @@ mod tests {
         let text = r#"[{"contract":"PEPE_USDT","volume_24h_quote":"21076878","quanto_multiplier":"10000000"}]"#;
         assert_eq!(parse_quote_volume(text).unwrap(), Decimal::from(21076878));
         assert!(parse_quote_volume("[]").is_err());
+    }
+
+    #[test]
+    fn parses_rest_order_book() {
+        let ob = r#"{"current":1700000000.5,"asks":[{"p":"0.0000126","s":12}],"bids":[{"p":"0.0000124","s":20}]}"#;
+        let book = parse_rest_order_book(ob, 20, 0).unwrap();
+        assert_eq!(book.ts_ms, 1_700_000_000_500);
+        assert_eq!(book.bids[0], ("0.0000124".parse().unwrap(), Decimal::from(20)));
+        assert_eq!(book.asks[0], ("0.0000126".parse().unwrap(), Decimal::from(12)));
+    }
+
+    struct FakeWs {
+        rx: mpsc::UnboundedReceiver<Result<Message, tokio_tungstenite::tungstenite::Error>>,
+        sent_tx: mpsc::UnboundedSender<Message>,
+    }
+
+    impl Stream for FakeWs {
+        type Item = Result<Message, tokio_tungstenite::tungstenite::Error>;
+
+        fn poll_next(
+            mut self: Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Self::Item>> {
+            self.rx.poll_recv(cx)
+        }
+    }
+
+    impl Sink<Message> for FakeWs {
+        type Error = tokio_tungstenite::tungstenite::Error;
+
+        fn poll_ready(
+            self: Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn start_send(self: Pin<&mut Self>, item: Message) -> Result<(), Self::Error> {
+            let _ = self.sent_tx.send(item);
+            Ok(())
+        }
+
+        fn poll_flush(
+            self: Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(
+            self: Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn drive_ws_stream_ignores_stale_generation_snapshots_on_rapid_resubscribe_and_parks() {
+        use std::sync::Mutex;
+        use tokio::sync::oneshot;
+
+        let (_in_tx, in_rx) = mpsc::unbounded_channel();
+        let (sent_tx, mut sent_rx) = mpsc::unbounded_channel();
+        let mut ws = FakeWs { rx: in_rx, sent_tx };
+        let venue = Venue::new("gate_futures");
+        let pepe = Symbol::new("PEPE", "USDT");
+        let doge = Symbol::new("DOGE", "USDT");
+
+        // 用受控 oneshot 模拟异步 REST 快照乱序返回：gen1(PEPE) 与已退订 DOGE 延迟返回，gen2(PEPE) 正常生效
+        let pending_snaps: Arc<Mutex<Vec<(Symbol, oneshot::Sender<anyhow::Result<OrderBookSnapshot>>)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let (snap_req_tx, mut snap_req_rx) = mpsc::unbounded_channel();
+        let pending_for_cb = pending_snaps.clone();
+
+        let mut subscribed = BTreeSet::new();
+        let mut desired = BTreeSet::from([pepe.clone(), doge.clone()]);
+        let bus = Arc::new(TopicBus::new());
+        let mut sub_updates = bus.subscribe::<VenueSubscription>(Topic::venue_subscription(venue.clone()));
+        let mut pepe_books = bus.subscribe::<OrderBookLevels>(Topic::order_book(venue.clone(), pepe.clone()));
+        let mut doge_books = bus.subscribe::<OrderBookLevels>(Topic::order_book(venue.clone(), doge.clone()));
+
+        let bus_driver = bus.clone();
+        let venue_driver = venue.clone();
+        let pepe_driver = pepe.clone();
+        let driver = tokio::spawn(async move {
+            // 1) 初始订阅 PEPE + DOGE：1 条 book_ticker subscribe + 2 条 order_book_update subscribe
+            for _ in 0..3 {
+                let _ = sent_rx.recv().await.unwrap();
+            }
+            let _ = snap_req_rx.recv().await.unwrap();
+            let _ = snap_req_rx.recv().await.unwrap();
+
+            // 2) 快照尚未返回时立即全部退订（改为只订 BTC，再立刻切回重订新一代 PEPE）
+            let btc = Symbol::new("BTC", "USDT");
+            bus_driver.publish(
+                Topic::venue_subscription(venue_driver.clone()),
+                VenueSubscription::from_symbols([btc]),
+            );
+            // 消费退订 PEPE+DOGE (1 bt + 2 ob) + 订阅 BTC (1 bt + 1 ob) = 5 条帧
+            for _ in 0..5 {
+                let frame = match sent_rx.recv().await.unwrap() {
+                    Message::Text(t) => serde_json::from_str::<serde_json::Value>(&t).unwrap(),
+                    other => panic!("expected text frame, got {other:?}"),
+                };
+                assert!(frame["event"] == "unsubscribe" || frame["event"] == "subscribe");
+            }
+            let _ = snap_req_rx.recv().await.unwrap(); // BTC snap req
+
+            // 切回重订 PEPE（新一代 sub_gen）
+            bus_driver.publish(
+                Topic::venue_subscription(venue_driver.clone()),
+                VenueSubscription::from_symbols([pepe_driver.clone()]),
+            );
+            for _ in 0..4 {
+                let _ = sent_rx.recv().await.unwrap();
+            }
+            let _ = snap_req_rx.recv().await.unwrap(); // PEPE gen2 snap req
+
+            // 取出全部挂起的快照请求：按请求顺序依次是 [DOGE(gen1), PEPE(gen1), BTC, PEPE(gen2)]
+            let mut reqs = std::mem::take(&mut *pending_snaps.lock().unwrap());
+            assert_eq!(reqs.len(), 4);
+            let (sym_pepe_new, tx_pepe_new) = reqs.pop().unwrap();
+            let (_sym_btc, tx_btc) = reqs.pop().unwrap();
+            let first_two = reqs;
+            assert_eq!(sym_pepe_new, pepe_driver);
+
+            // 先放行已退订 BTC 的报错 + 第一代 PEPE 的旧价格(999)：均应被 sub_gen 防护静默丢弃，绝不断连或污染！
+            let _ = tx_btc.send(Err(anyhow::anyhow!("stale network failure after unsubscribe")));
+            for (sym, tx) in first_two {
+                if sym == pepe_driver {
+                    let _ = tx.send(Ok(OrderBookSnapshot {
+                        id: 1,
+                        bids: vec![(Decimal::from(999), Decimal::ONE)],
+                        asks: vec![(Decimal::from(1000), Decimal::ONE)],
+                    }));
+                } else {
+                    let _ = tx.send(Err(anyhow::anyhow!("stale doge error")));
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            assert!(pepe_books.next().now_or_never().is_none(), "stale gen1 snapshot must be discarded");
+
+            // 放行新一代 PEPE 的快照(价格 123)：正常生效并发布！
+            let _ = tx_pepe_new.send(Ok(OrderBookSnapshot {
+                id: 50,
+                bids: vec![(Decimal::from(123), Decimal::TEN)],
+                asks: vec![(Decimal::from(124), Decimal::TEN)],
+            }));
+            let (_, book) = tokio::time::timeout(Duration::from_millis(200), pepe_books.next())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(book.bids[0].0, Decimal::from(123));
+
+            // 3) 清空订阅集 -> 优雅发送 Close 并返回 IdleParked
+            bus_driver.publish(Topic::venue_subscription(venue_driver), VenueSubscription::default());
+            let close_msg = sent_rx.recv().await.unwrap();
+            assert!(matches!(close_msg, Message::Close(_)));
+        });
+
+        let reason = tokio::time::timeout(
+            Duration::from_secs(2),
+            drive_ws_stream(
+                &mut ws,
+                &venue,
+                &mut subscribed,
+                &mut desired,
+                &mut sub_updates,
+                &bus,
+                Duration::from_secs(600),
+                move |sym| {
+                    let (tx, rx) = oneshot::channel();
+                    pending_for_cb.lock().unwrap().push((sym.clone(), tx));
+                    let _ = snap_req_tx.send(sym);
+                    Box::pin(async move { rx.await.unwrap_or_else(|_| anyhow::bail!("cancelled")) })
+                },
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reason, WsExitReason::IdleParked);
+        driver.await.unwrap();
+        assert!(doge_books.next().now_or_never().is_none());
     }
 }

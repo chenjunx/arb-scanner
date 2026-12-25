@@ -12,7 +12,7 @@ use crate::accounting::balance_stream::BalanceUpdate;
 use crate::market_data::orderbook::OrderBookLevels;
 use crate::order_manager::types::{AnyOrderRequest, CancelRequest, OrderEvent};
 use crate::report::ReportEvent;
-use crate::types::{Quote, Symbol, Venue};
+use crate::types::{Quote, Symbol, Venue, VenueSubscription};
 
 const CHANNEL_CAPACITY: usize = 1024;
 
@@ -35,6 +35,8 @@ pub enum Topic {
     OrderEvent { strategy_id: String },
     /// 余额变动事件：venue 级别，payload=`BalanceUpdate`
     BalanceUpdate { venue: Venue },
+    /// 单所公共行情生效订阅集合变更：策略模块总管 -> WS 行情源/`MarketDataCache`，payload=`VenueSubscription`
+    VenueSubscription { venue: Venue },
     /// 策略状态快照：策略 -> `ReportTracker`，全局单一 topic，payload=`ReportEvent`
     Report,
 }
@@ -49,6 +51,7 @@ impl fmt::Display for Topic {
             Self::OrderCancel => write!(f, "orders.cancel"),
             Self::OrderEvent { strategy_id } => write!(f, "events.order.{}", strategy_id),
             Self::BalanceUpdate { venue } => write!(f, "balance.{}", venue),
+            Self::VenueSubscription { venue } => write!(f, "subscription.{}", venue),
             Self::Report => write!(f, "report"),
         }
     }
@@ -83,6 +86,10 @@ impl Topic {
 
     pub fn balance_update(venue: Venue) -> Self {
         Self::BalanceUpdate { venue }
+    }
+
+    pub fn venue_subscription(venue: Venue) -> Self {
+        Self::VenueSubscription { venue }
     }
 
     pub fn report() -> Self {
@@ -127,6 +134,7 @@ pub struct TopicBus {
     order_cancel_channel: broadcast::Sender<CancelRequest>,
     order_event_channels: DashMap<String, broadcast::Sender<OrderEvent>>,
     balance_update_channels: DashMap<Venue, broadcast::Sender<BalanceUpdate>>,
+    venue_subscription_channels: DashMap<Venue, broadcast::Sender<VenueSubscription>>,
     report_channel: broadcast::Sender<ReportEvent>,
 }
 
@@ -141,6 +149,7 @@ impl TopicBus {
             order_cancel_channel: broadcast::channel(CHANNEL_CAPACITY).0,
             order_event_channels: DashMap::new(),
             balance_update_channels: DashMap::new(),
+            venue_subscription_channels: DashMap::new(),
             report_channel: broadcast::channel(CHANNEL_CAPACITY).0,
         }
     }
@@ -197,6 +206,13 @@ impl TopicBus {
 
     fn balance_update_sender_for(&self, venue: &Venue) -> broadcast::Sender<BalanceUpdate> {
         self.balance_update_channels
+            .entry(venue.clone())
+            .or_insert_with(|| broadcast::channel(CHANNEL_CAPACITY).0)
+            .clone()
+    }
+
+    fn venue_subscription_sender_for(&self, venue: &Venue) -> broadcast::Sender<VenueSubscription> {
+        self.venue_subscription_channels
             .entry(venue.clone())
             .or_insert_with(|| broadcast::channel(CHANNEL_CAPACITY).0)
             .clone()
@@ -357,6 +373,27 @@ impl BusMessage for BalanceUpdate {
             Box::pin(lagged_filter_map(topic.clone(), receiver))
         } else {
             warn!("TopicBus::subscribe: topic {topic} does not carry BalanceUpdate data");
+            Box::pin(futures_util::stream::empty())
+        }
+    }
+}
+
+impl BusMessage for VenueSubscription {
+    fn publish(bus: &TopicBus, topic: Topic, data: Self) {
+        if let Topic::VenueSubscription { ref venue } = topic {
+            let sender = bus.venue_subscription_sender_for(venue);
+            let _ = sender.send(data);
+        } else {
+            warn!("TopicBus::publish: topic {topic} does not carry VenueSubscription data");
+        }
+    }
+
+    fn subscribe(bus: &TopicBus, topic: Topic) -> BoxTopicStream<Self> {
+        if let Topic::VenueSubscription { ref venue } = topic {
+            let receiver = bus.venue_subscription_sender_for(venue).subscribe();
+            Box::pin(lagged_filter_map(topic.clone(), receiver))
+        } else {
+            warn!("TopicBus::subscribe: topic {topic} does not carry VenueSubscription data");
             Box::pin(futures_util::stream::empty())
         }
     }

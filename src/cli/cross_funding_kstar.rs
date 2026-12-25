@@ -21,11 +21,11 @@ use crate::exchange_info::bitget::BitgetExchangeInfoProvider;
 use crate::exchange_info::gate::GateExchangeInfoProvider;
 use crate::exchange_info::okx::OkxExchangeInfoProvider;
 use crate::exchange_info::types::PerpContractSpec;
-use crate::market_data::binance_futures::BinanceFuturesKlineClient;
-use crate::market_data::bitget_futures::BitgetFuturesKlineClient;
-use crate::market_data::gate_futures::GateFuturesKlineClient;
-use crate::market_data::okx_futures::OkxFuturesKlineClient;
-use crate::market_data::{HOUR_MS, KlineInterval, KlineProvider, now_ms};
+use crate::market_data::binance_futures::BinanceFuturesMarketClient;
+use crate::market_data::bitget_futures::BitgetFuturesMarketClient;
+use crate::market_data::gate_futures::GateFuturesMarketClient;
+use crate::market_data::okx_futures::OkxFuturesMarketClient;
+use crate::market_data::{HOUR_MS, KlineInterval, MarketDataProvider, now_ms};
 use crate::net;
 use crate::strategy::cross_funding::{LegSpec, PerpExchange, parse_pair_key, parse_pairs_csv, pair_key};
 use crate::strategy::kstar_store::KStarStore;
@@ -202,7 +202,7 @@ async fn calibrate_pair(
 ) -> anyhow::Result<KStarTable> {
     let (long_spec, short_spec) =
         tokio::try_join!(contract_spec(long, proxy), contract_spec(short, proxy)).context("合约规格")?;
-    let (long_client, short_client) = (kline_client(long.exchange, proxy)?, kline_client(short.exchange, proxy)?);
+    let (long_client, short_client) = (market_client(long.exchange, proxy)?, market_client(short.exchange, proxy)?);
     let (long_klines, short_klines) = tokio::try_join!(
         long_client.klines_range(&long.symbol, KlineInterval::H1, start_ms, end_ms),
         short_client.klines_range(&short.symbol, KlineInterval::H1, start_ms, end_ms),
@@ -257,13 +257,13 @@ async fn contract_spec(leg: &LegSpec, proxy: Option<&str>) -> anyhow::Result<Per
     provider.perpetual_contract_spec(&leg.symbol).await
 }
 
-fn kline_client(exchange: PerpExchange, proxy: Option<&str>) -> anyhow::Result<Arc<dyn KlineProvider>> {
+fn market_client(exchange: PerpExchange, proxy: Option<&str>) -> anyhow::Result<Arc<dyn MarketDataProvider>> {
     let venue = exchange.venue();
     Ok(match exchange {
-        PerpExchange::Binance => Arc::new(BinanceFuturesKlineClient::new(venue, false, proxy)?),
-        PerpExchange::Gate => Arc::new(GateFuturesKlineClient::new(venue, proxy)?),
-        PerpExchange::Okx => Arc::new(OkxFuturesKlineClient::new(venue, proxy)?),
-        PerpExchange::Bitget => Arc::new(BitgetFuturesKlineClient::new(venue, proxy)?),
+        PerpExchange::Binance => Arc::new(BinanceFuturesMarketClient::new(venue, false, proxy)?),
+        PerpExchange::Gate => Arc::new(GateFuturesMarketClient::new(venue, proxy)?),
+        PerpExchange::Okx => Arc::new(OkxFuturesMarketClient::new(venue, proxy)?),
+        PerpExchange::Bitget => Arc::new(BitgetFuturesMarketClient::new(venue, proxy)?),
     })
 }
 

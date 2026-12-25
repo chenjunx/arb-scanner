@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::sync::Arc;
 
 use anyhow::Context;
 use async_trait::async_trait;
@@ -10,7 +9,6 @@ use rust_decimal::Decimal;
 use serde::Deserialize;
 
 use crate::market_data::now_ms;
-use crate::market_data::orderbook::OrderBookLevels;
 use crate::types::{Symbol, Venue};
 
 use super::types::{
@@ -114,7 +112,7 @@ impl BinanceExchangeInfoProvider {
             .send()
             .await
             .context("binance exchange_info public request failed")?;
-        super::read_http_text(resp)
+        crate::net::read_http_text(resp)
             .await
             .context("failed to read binance exchange_info public response body")
     }
@@ -268,18 +266,6 @@ fn default_binance_perp_fee() -> TradingFee {
     }
 }
 
-fn binance_depth_bucket(limit: usize) -> usize {
-    match limit {
-        0..=5 => 5,
-        6..=10 => 10,
-        11..=20 => 20,
-        21..=50 => 50,
-        51..=100 => 100,
-        101..=500 => 500,
-        _ => 1000,
-    }
-}
-
 #[async_trait]
 impl PerpMarketProvider for BinanceExchangeInfoProvider {
     fn venue(&self) -> Venue {
@@ -293,19 +279,6 @@ impl PerpMarketProvider for BinanceExchangeInfoProvider {
             self.public_request(self.futures_host, "/fapi/v1/ticker/24hr", Vec::new()),
         )?;
         parse_perpetual_market_snapshots(&info_text, &premium_text, &ticker_text)
-    }
-
-    async fn fetch_perp_order_book(&self, symbol: &Symbol, limit: usize) -> anyhow::Result<OrderBookLevels> {
-        let capped = limit.max(1);
-        let bucket = binance_depth_bucket(capped);
-        let params = vec![
-            ("symbol".to_string(), Self::binance_symbol(symbol)),
-            ("limit".to_string(), bucket.to_string()),
-        ];
-        let text = self
-            .public_request(self.futures_host, "/fapi/v1/depth", params)
-            .await?;
-        parse_perp_order_book(&text, capped, now_ms())
     }
 }
 
@@ -798,53 +771,6 @@ fn parse_perpetual_market_snapshots(
     Ok(out)
 }
 
-#[derive(Debug, Deserialize)]
-struct DepthResponse {
-    #[serde(default, rename = "E")]
-    event_time_ms: Option<u64>,
-    #[serde(default)]
-    bids: Vec<[String; 2]>,
-    #[serde(default)]
-    asks: Vec<[String; 2]>,
-}
-
-fn parse_perp_order_book(text: &str, limit: usize, fallback_ts_ms: u64) -> anyhow::Result<OrderBookLevels> {
-    if let Ok(err) = serde_json::from_str::<ErrorResponse>(text) {
-        anyhow::bail!("binance futures depth error {}: {}", err.code, err.msg);
-    }
-    let resp: DepthResponse =
-        serde_json::from_str(text).with_context(|| format!("failed to parse binance futures depth: {text}"))?;
-    let mut bids: Vec<(Decimal, Decimal)> = resp
-        .bids
-        .into_iter()
-        .filter_map(|[p, q]| {
-            let px = parse_opt_dec(&p).filter(|v| *v > Decimal::ZERO)?;
-            let qty = parse_opt_dec(&q).filter(|v| *v > Decimal::ZERO)?;
-            Some((px, qty))
-        })
-        .collect();
-    bids.sort_by(|a, b| b.0.cmp(&a.0));
-    bids.truncate(limit);
-
-    let mut asks: Vec<(Decimal, Decimal)> = resp
-        .asks
-        .into_iter()
-        .filter_map(|[p, q]| {
-            let px = parse_opt_dec(&p).filter(|v| *v > Decimal::ZERO)?;
-            let qty = parse_opt_dec(&q).filter(|v| *v > Decimal::ZERO)?;
-            Some((px, qty))
-        })
-        .collect();
-    asks.sort_by(|a, b| a.0.cmp(&b.0));
-    asks.truncate(limit);
-
-    Ok(OrderBookLevels {
-        bids: Arc::new(bids),
-        asks: Arc::new(asks),
-        ts_ms: resp.event_time_ms.filter(|&t| t > 0).unwrap_or(fallback_ts_ms),
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1202,11 +1128,5 @@ mod tests {
         assert_eq!(s.min_notional_usdt, Decimal::from(5));
         assert_eq!(s.spec.price_unit, Decimal::from(1000));
         assert_eq!(s.spec.qty_unit, Decimal::from(1000));
-
-        let depth = r#"{"E":1700000001234,"bids":[["0.0124","100"],["0.0125","200"]],"asks":[["0.0127","50"],["0.0126","80"]]}"#;
-        let book = parse_perp_order_book(depth, 1, 999).unwrap();
-        assert_eq!(book.ts_ms, 1_700_000_001_234);
-        assert_eq!(book.bids.as_ref(), &vec![("0.0125".parse().unwrap(), Decimal::from(200))]);
-        assert_eq!(book.asks.as_ref(), &vec![("0.0126".parse().unwrap(), Decimal::from(80))]);
     }
 }
