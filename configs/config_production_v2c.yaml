@@ -65,3 +65,12 @@ circuit_breakers:
   max_ws_stale_sec: 5              # 行情 WebSocket 断流超过 5 秒暂停开新仓并切 REST 守护平仓
   max_consecutive_hedge_errors: 2  # 连续 2 次对冲异常触发全局 Kill-Switch 锁定并电话/机器人告警
   kill_switch_file: "logs/funding_arb_v2c.kill"
+
+notifications:
+  # 敏感凭证请通过环境变量或项目根目录 .env 配置：TELEGRAM_BOT_TOKEN 与 TELEGRAM_CHAT_ID（可选 TELEGRAM_MESSAGE_THREAD_ID）
+  enabled: true
+  notify_on_start_stop: true           # 进程启动恢复与优雅停止通知
+  notify_on_open_close: true           # 开仓与平仓三维归因明细通知
+  notify_on_funding: false             # 单笔资金费结算入账通知（默认关闭防高频刷屏）
+  notify_on_error: true                # Kill-Switch 与关键风控/异常告警（Shadow 与后续实盘共用）
+  status_report_interval_minutes: 240  # 定时运行状态汇总推送间隔（分钟，240 = 每 4 小时；设 0 关闭定时汇总）

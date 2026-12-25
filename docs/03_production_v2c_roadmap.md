@@ -15,7 +15,7 @@
 | **Step 2** | 模拟闭环 | **独立策略 Redis 账本 + Shadow 影子模拟盘** | ✅ **已完成（线上观察中）** | 独立命名空间 `arb_scanner:strategy:...`、盘口 VWAP 模拟开平仓、真实结算计租、`P2/P3/P4` 退出归因 |
 | **Step 3** | **纯基建 1** | **Rust 合约订单网关基建补齐** | ✅ **已完成** | 四所 `reduce_only` 透传、四所 `LimitIoc`、Binance 动态成交流解析、REST 查单回补与真实手续费暴露（**零改动策略逻辑**） |
 | **Step 4** | **纯基建 2** | **四所合约账户、逐仓保证金与账单基建** | ✅ **已完成** | `PerpAccountProvider`（余额、逐仓保证金/强平价/风险度、单向模式核验、设逐仓 `2x` & 补保证金、签名资金费流水）+ `--status` 实盘账户只读面板 |
-| **Step 5** | **纯基建 3** | **运行时动态 WS 盘口引擎 + 行情鲜活度基建** | ✅ **已完成** | 策略模块多策略 `SubscriptionManager`、`ArbitrageEngine` `StreamMap`、四所 `FuturesSource` 动态订阅/退订与空集挂起、独立 `MarketDataCache` 多档盘口与毫秒鲜活度暴露（告警模块延后，**零改动策略逻辑**） |
+| **Step 5** | **纯基建 3** | **运行时动态 WS 盘口引擎 + 行情鲜活度与通知基建** | ✅ **已完成** | 多策略 `SubscriptionManager`、`ArbitrageEngine` `StreamMap`、四所 `FuturesSource` 动态订阅/退订、`MarketDataCache` 多档盘口与鲜活度暴露、Rust `report::TelegramChannel` 即时与定期推送（已接入 Shadow 监控） |
 | **Step 6** | 实盘闭环 | **`double_taker` 实盘执行与 `P0/P1` 风控闭环** | ⏳ **待开始（下一步）** | 按原规格书串联 Step 3~5 基建上线 `DoubleTakerDriver`、24h K 线异源黑名单巡检、`P0/P1` 实盘防爆、1s 回滚与 3% 回撤断路器 |
 | **Step 7** | 旗舰执行 | **`maker_taker` 一挂一吃实盘执行状态机** | ⏳ 待观察后推进 | 薄腿 `Post-Only` 挂单 + 满 `$15` 增量对冲 + `500ms` 基差 `< 0%` / `20s` 超时撤单残差清洗 + 大单拆分 |
 
@@ -61,10 +61,10 @@
 
 ---
 
-### ✅ Step 5（纯基建 3 — 已完成）：运行时动态 WebSocket 盘口订阅引擎 + 行情鲜活度基建（零触碰当前 Shadow 策略逻辑）
+### ✅ Step 5（纯基建 3 — 已完成）：运行时动态 WebSocket 盘口订阅引擎 + 行情鲜活度与 Telegram 通知基建
 - [x] **策略模块多策略订阅总管与运行时动态增删 WS 盘口订阅**：在 `src/strategy/subscription.rs` 新增多策略记名总管 `SubscriptionManager`（按 `(strategy_id, Quote|OrderBook)` + 启动静态 `pinned` 保底集合并需求，单向通过 `Topic::VenueSubscription { venue }` 广播目标集合，保持 `TopicBus` 纯粹发布/订阅），升级 `ArbitrageEngine` 为 `StreamMap` 动态增删流，并改造四所 `FuturesSource`（Binance / OKX / Gate 含异步快照代数 `sub_gen` 防竞态 / Bitget）与 `MockRunner` 支持运行期在线 `subscribe` / `unsubscribe`、退订本地增量簿清理及空订阅集静默挂起（`IdleParked`）
 - [x] **独立行情缓存（`MarketDataCache`）多档盘口快照与单合约鲜活度暴露**：`MarketDataCache` 作为总线消费者订阅 `Topic::VenueSubscription` 自动跟进活跃合约并清理退订快照，向 Python `StrategyContext` 暴露 `latest_order_book`、`order_book_age_ms`、`quote_age_ms` 与 `subscribed_order_books`，支撑“WS 断流 `> 5s` 自动无感回退 REST `fetch_order_book`”（Rust 652 项 + `pytest` 20 项单测全绿）
-- [ ] ⏸️ **【已搁置延后】独立 IM 告警推送模块（`notifier.py`）**：Telegram / 飞书 / 钉钉 Webhook 通知模块按阶段评审决定延后开发，暂不纳入 Step 5 基建范围
+- [x] **Rust `report` 即时通知总线与 `TelegramChannel` 渠道 + Shadow 监控接入**：在 `src/report/` 扩展 `ReportEvent::Notification` 即时事件、`ReportTracker::spawn_with_shutdown` 退出优雅排空与 `TelegramChannel`（复用 `reqwest` 代理、UTF-8 安全分片、429/5xx 退避重试与 Token 脱敏，全项目 Rust/Python 策略共用），通过 `Strategy::publish_report_notification` / `ctx.publish_notification` 接入 Shadow 模拟盘启停、开平仓三维归因、每 4h 状态汇总及 `--test-notify` 自检（零改动交易规则）
 
 ---
 

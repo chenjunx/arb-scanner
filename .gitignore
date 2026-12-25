@@ -11,4 +11,7 @@ __pycache__/
 *.whl
 .idea/
 *.stackdump
+.env
+.env.*
+!.env.example
 

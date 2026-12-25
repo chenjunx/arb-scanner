@@ -225,12 +225,13 @@ pub struct EngineRunner {
     funding_interval_secs: u64,
     funding_initial_lookback_hours: u64,
     timer_interval_ms: Option<u64>,
+    enable_notifications: bool,
 }
 
 #[pymethods]
 impl EngineRunner {
     #[new]
-    #[pyo3(signature = (venues, *, live = false, redis_url = None, proxy = None, report_interval_secs = 300, funding_interval_secs = 1800, funding_initial_lookback_hours = 168, timer_interval_ms = Some(1000)))]
+    #[pyo3(signature = (venues, *, live = false, redis_url = None, proxy = None, report_interval_secs = 300, funding_interval_secs = 1800, funding_initial_lookback_hours = 168, timer_interval_ms = Some(1000), enable_notifications = true))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         venues: Vec<VenueConfig>,
@@ -241,6 +242,7 @@ impl EngineRunner {
         funding_interval_secs: u64,
         funding_initial_lookback_hours: u64,
         timer_interval_ms: Option<u64>,
+        enable_notifications: bool,
     ) -> PyResult<Self> {
         if venues.is_empty() {
             return Err(PyValueError::new_err("venues must contain at least one VenueConfig"));
@@ -263,6 +265,7 @@ impl EngineRunner {
             funding_interval_secs,
             funding_initial_lookback_hours,
             timer_interval_ms: timer_interval_ms.filter(|&ms| ms > 0),
+            enable_notifications,
         })
     }
 
@@ -280,6 +283,7 @@ impl EngineRunner {
         let funding_interval_secs = self.funding_interval_secs;
         let funding_initial_lookback_hours = self.funding_initial_lookback_hours;
         let timer_interval_ms = self.timer_interval_ms;
+        let enable_notifications = self.enable_notifications;
 
         py.allow_threads(|| {
             let rt = build_tokio_runtime()?;
@@ -616,10 +620,27 @@ impl EngineRunner {
                     (Some(pipeline.order_manager), pipeline.stream_handles)
                 } else {
                     info!("EngineRunner({strategy_name}): paper mode (live=False), order execution disabled");
-                    if report_interval_secs > 0 {
-                        wiring::spawn_strategy_report_tracker(&bus, Duration::from_secs(report_interval_secs));
-                    }
                     (None, Vec::new())
+                };
+
+                // 统一挂载 Rust `ReportTracker` 监听 `Topic::report()`，并在退出 `invoke_stop` 后优雅排空：
+                // 注意：若 `live && report_interval_secs > 0`，`build_manual_pipeline` 内部已挂载过带持仓板块的
+                // `ReportTracker`，此处不重复挂载以免双倍推送。
+                let (report_stop_tx, report_stop_rx) = watch::channel(false);
+                let report_handle = if live && report_interval_secs > 0 {
+                    None
+                } else {
+                    let channels = wiring::build_report_channels(proxy.as_deref(), enable_notifications);
+                    let tracker = if report_interval_secs > 0 {
+                        crate::report::ReportTracker::new(
+                            Vec::new(),
+                            channels,
+                            Duration::from_secs(report_interval_secs),
+                        )
+                    } else {
+                        crate::report::ReportTracker::instant_only(channels)
+                    };
+                    Some(tracker.with_bus(&bus).spawn_with_shutdown(report_stop_rx))
                 };
 
                 let position_manager = order_manager.as_ref().map(|om| om.position_manager().clone());
@@ -690,6 +711,10 @@ impl EngineRunner {
                     h.abort();
                 }
                 adapter.invoke_stop();
+                let _ = report_stop_tx.send(true);
+                if let Some(rh) = report_handle {
+                    let _ = tokio::time::timeout(Duration::from_secs(5), rh).await;
+                }
                 cache_handle.abort();
                 for handle in stream_handles.into_iter().chain(source_handles) {
                     handle.abort();
@@ -1887,12 +1912,37 @@ fn spawn_mock_market_feed(
     })
 }
 
+struct MockCaptureReportChannel {
+    notifications: Arc<Mutex<Vec<(String, String)>>>,
+}
+
+#[async_trait]
+impl crate::report::ReportChannel for MockCaptureReportChannel {
+    async fn send(&self, _report: &crate::report::Report) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    async fn send_notification(
+        &self,
+        _source_id: &str,
+        _at_ms: u64,
+        section: &crate::report::ReportSectionOutput,
+    ) -> anyhow::Result<()> {
+        self.notifications
+            .lock()
+            .unwrap()
+            .push((section.title.clone(), section.body.clone()));
+        Ok(())
+    }
+}
+
 /// 纯内存离线沙箱运行器（无需联网、无需 API Key、无需 Redis）。
 #[pyclass(name = "MockRunner")]
 pub struct MockRunner {
     venues: Vec<MockVenueConfig>,
     timer_interval_ms: Option<u64>,
     max_runtime_ms: Option<u64>,
+    notifications: Arc<Mutex<Vec<(String, String)>>>,
 }
 
 #[pymethods]
@@ -1911,11 +1961,20 @@ impl MockRunner {
             venues,
             timer_interval_ms: timer_interval_ms.filter(|&ms| ms > 0),
             max_runtime_ms: max_runtime_ms.filter(|&ms| ms > 0),
+            notifications: Arc::new(Mutex::new(Vec::new())),
         })
+    }
+
+    /// 返回最近一次 `run(strategy)` 期间经由 Rust `Topic::report()` -> `ReportTracker` -> `ReportChannel`
+    /// 投递的全部即时通知列表 `[(title, body), ...]`（含 `on_stop` 排空通知）。
+    fn published_notifications(&self) -> Vec<(String, String)> {
+        self.notifications.lock().unwrap().clone()
     }
 
     fn run(&self, py: Python<'_>, strategy: Bound<'_, PyAny>) -> PyResult<()> {
         ensure_runtime_init();
+        self.notifications.lock().unwrap().clear();
+        let captured_notifications = self.notifications.clone();
         let (strategy_name, callbacks) = extract_strategy_info(&strategy)?;
         let py_strategy = strategy.unbind();
         let venues = self.venues.clone();
@@ -2114,6 +2173,17 @@ impl MockRunner {
                         .spawn_for_venues(bus.clone(), initial_by_venue.clone()),
                 );
 
+                let (report_stop_tx, report_stop_rx) = watch::channel(false);
+                let mock_channels: Vec<Arc<dyn crate::report::ReportChannel>> = vec![
+                    Arc::new(crate::report::channels::LogChannel),
+                    Arc::new(MockCaptureReportChannel {
+                        notifications: captured_notifications,
+                    }),
+                ];
+                let report_handle = crate::report::ReportTracker::instant_only(mock_channels)
+                    .with_bus(&bus)
+                    .spawn_with_shutdown(report_stop_rx);
+
                 let (stop_tx, mut stop_rx) = watch::channel(false);
                 let adapter = PyStrategyAdapter::new(
                     strategy_name,
@@ -2176,6 +2246,8 @@ impl MockRunner {
                 };
 
                 adapter.invoke_stop();
+                let _ = report_stop_tx.send(true);
+                let _ = report_handle.await;
                 for h in bg_handles {
                     h.abort();
                 }

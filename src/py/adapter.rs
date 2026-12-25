@@ -722,6 +722,12 @@ impl StrategyContext {
         self.adapter.publish_report_snapshot(body);
     }
 
+    /// 发布即时通知到报告总线（`Strategy::publish_report_notification`），由 Rust `ReportTracker`
+    /// 立即异步分发给 `LogChannel` / `TelegramChannel` 等已注册渠道。
+    fn publish_notification(&self, title: String, body: String) {
+        self.adapter.publish_report_notification(title, body);
+    }
+
     // ==================== 3. 本地总线缓存 / 权威订单 / 本地仓位查询 ====================
 
     /// 读取 `MarketDataCache` 上该 `(venue, symbol)` 的最新一帧 BBO 行情快照；未订阅或已退订时返回 `None`。

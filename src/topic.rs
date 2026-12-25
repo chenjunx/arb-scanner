@@ -445,7 +445,9 @@ mod report_tests {
         bus.publish(Topic::report(), snapshot("s", "body"));
         let (topic, event) = stream.next().await.unwrap();
         assert_eq!(topic, Topic::Report);
-        let ReportEvent::Snapshot { source_id, section, .. } = event;
+        let ReportEvent::Snapshot { source_id, section, .. } = event else {
+            panic!("expected ReportEvent::Snapshot");
+        };
         assert_eq!(source_id, "s");
         assert_eq!(section.body, "body");
     }
@@ -457,7 +459,9 @@ mod report_tests {
         let mut stream = bus.subscribe::<ReportEvent>(Topic::report());
         bus.publish(Topic::report(), snapshot("s", "kept"));
         let (_, event) = stream.next().await.unwrap();
-        let ReportEvent::Snapshot { section, .. } = event;
+        let ReportEvent::Snapshot { section, .. } = event else {
+            panic!("expected ReportEvent::Snapshot");
+        };
         assert_eq!(section.body, "kept");
     }
 

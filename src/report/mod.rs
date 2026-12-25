@@ -7,7 +7,7 @@ pub mod tracker;
 pub mod types;
 
 pub use channel::ReportChannel;
-pub use channels::LogChannel;
+pub use channels::{LogChannel, TelegramChannel};
 pub use event::ReportEvent;
 pub use section::ReportSection;
 pub use sections::{OrderSection, PortfolioSection};

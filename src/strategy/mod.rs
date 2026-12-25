@@ -384,6 +384,13 @@ pub trait Strategy: Send + Sync {
         self.bus().publish(Topic::report(), ReportEvent::snapshot(self.name(), self.name(), body));
     }
 
+    /// 发布即时通知事件到 `Topic::report()`，`ReportTracker` 收到后立即分发给所有已注册的
+    /// `ReportChannel`（如 `LogChannel` / `TelegramChannel`），不参与快照覆盖、不等待定时周期。
+    fn publish_report_notification(&self, title: String, body: String) {
+        self.bus()
+            .publish(Topic::report(), ReportEvent::notification(self.name(), title, body));
+    }
+
     /// 生成 client_order_id，带随机后缀避免同一策略在同一毫秒内提交多笔订单时
     /// 撞车（`RiskService` 不再兜底生成，见 `risk_service.rs` 的改动）。
     fn generate_client_order_id(&self) -> String {

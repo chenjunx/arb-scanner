@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from decimal import Decimal
 import os
 import sys
@@ -21,6 +21,11 @@ from strategies.funding_arb_v2c.config import (  # noqa: E402
 from strategies.funding_arb_v2c.ledger import (  # noqa: E402
     InMemoryStrategyStore,
     StrategyLedger,
+)
+from strategies.funding_arb_v2c.notifier import (  # noqa: E402
+    describe_rust_telegram_status,
+    inject_dotenv_into_environ,
+    send_test_notification_via_rust,
 )
 from strategies.funding_arb_v2c.scanner import FundingArbScannerStrategy  # noqa: E402
 from strategies.funding_arb_v2c.strategy import (  # noqa: E402
@@ -168,6 +173,11 @@ def parse_args() -> argparse.Namespace:
         "--reset-shadow",
         action="store_true",
         help="清空 Redis 中当前策略的 shadow 模拟账本数据（不影响底座任何订单/真实仓位 Key）后退出",
+    )
+    parser.add_argument(
+        "--test-notify",
+        action="store_true",
+        help="同步发送一条 Telegram 通知连通性测试消息（附带当前 Shadow 账本快照）后立即退出",
     )
     parser.add_argument(
         "--redis-url",
@@ -478,9 +488,29 @@ def format_live_perp_accounts_report(
 
 
 def main() -> None:
+    inject_dotenv_into_environ(PROJECT_ROOT / ".env")
     args = parse_args()
     cfg_path = Path(args.config)
     config: StrategyConfig = load_strategy_config(cfg_path) if cfg_path.exists() else StrategyConfig()
+
+    if args.test_notify:
+        probe_notif_cfg = replace(config.notifications, enabled=True)
+        print(f"[Notifier 自检] {describe_rust_telegram_status(probe_notif_cfg, proxy=args.proxy)}")
+        ledger_opt: StrategyLedger | None = None
+        try:
+            ledger_opt = _open_redis_shadow_ledger(config, args.redis_url)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[Notifier 自检] Redis Shadow 账本未连接（仅测试 Rust TelegramChannel）: {exc}")
+        ok, detail = send_test_notification_via_rust(
+            config,
+            proxy=args.proxy,
+            ledger=ledger_opt,
+        )
+        if ok:
+            print(f"[Notifier 自检] PASS — Rust TelegramChannel 发送成功 ({detail})，请在客户端查收！")
+            return
+        print(f"[Notifier 自检] FAIL — 发送失败: {detail}", file=sys.stderr)
+        sys.exit(1)
 
     if args.reset_shadow:
         ledger = _open_redis_shadow_ledger(config, args.redis_url)
@@ -502,6 +532,10 @@ def main() -> None:
         else:
             backend = arb_scanner.StrategyRedisStore(
                 config.strategy_redis_namespace("shadow"), args.redis_url
+            )
+            print(
+                f"[Notifier 状态] {describe_rust_telegram_status(config.notifications, proxy=args.proxy)}",
+                flush=True,
             )
         ledger = StrategyLedger(backend)
         strategy: object = FundingArbShadowStrategy(
@@ -532,6 +566,7 @@ def main() -> None:
         report_interval_secs=0,
         funding_interval_secs=0,
         timer_interval_ms=1000,
+        enable_notifications=bool(args.shadow and config.notifications.enabled),
     )
     runner.run(strategy)
 

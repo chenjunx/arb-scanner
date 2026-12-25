@@ -198,6 +198,40 @@ fn kstar_active_json(pair: &str, redis_url: Option<&str>) -> PyResult<Option<Str
         .transpose()
 }
 
+/// 查询当前环境变量下 Rust `TelegramChannel` 是否已就绪；若已配置凭证则返回脱敏会话目标（如 `"chat=-10***321"`），未配置则返回 `None`。
+#[pyfunction]
+#[pyo3(signature = (proxy = None))]
+fn telegram_channel_status(proxy: Option<&str>) -> PyResult<Option<String>> {
+    let ch = crate::report::channels::TelegramChannel::from_env(proxy).map_err(anyhow_to_pyerr)?;
+    Ok(ch.map(|tg| tg.masked_target()))
+}
+
+/// 直接调用 Rust `TelegramChannel` 同步发送一条文本通知（供 `--test-notify` CLI 一键连通性自检使用），返回脱敏会话目标。
+#[pyfunction]
+#[pyo3(signature = (text, proxy = None))]
+fn send_telegram_notification(
+    py: Python<'_>,
+    text: String,
+    proxy: Option<String>,
+) -> PyResult<String> {
+    let tg = crate::report::channels::TelegramChannel::from_env(proxy.as_deref())
+        .map_err(anyhow_to_pyerr)?
+        .ok_or_else(|| {
+            PyRuntimeError::new_err(
+                "TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID is not configured in environment",
+            )
+        })?;
+    let target = tg.masked_target();
+    py.allow_threads(|| {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| PyRuntimeError::new_err(format!("failed to build tokio runtime: {e}")))?;
+        rt.block_on(tg.send_text(&text)).map_err(anyhow_to_pyerr)
+    })?;
+    Ok(target)
+}
+
 #[pymodule]
 fn arb_scanner(m: &Bound<'_, PyModule>) -> PyResult<()> {
     ensure_runtime_init();
@@ -206,6 +240,8 @@ fn arb_scanner(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(normalize_perp_venue, m)?)?;
     m.add_function(wrap_pyfunction!(parse_perp_symbol, m)?)?;
     m.add_function(wrap_pyfunction!(kstar_active_json, m)?)?;
+    m.add_function(wrap_pyfunction!(telegram_channel_status, m)?)?;
+    m.add_function(wrap_pyfunction!(send_telegram_notification, m)?)?;
 
     m.add_class::<PyQuote>()?;
     m.add_class::<PyOrderBook>()?;

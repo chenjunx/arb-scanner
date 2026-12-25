@@ -6,7 +6,18 @@ use super::types::ReportSectionOutput;
 pub enum ReportEvent {
     /// 某个来源当前状态的快照：`ReportTracker` 按 `source_id` 只保留最新一份，
     /// 下一次出报告时作为一节输出。
-    Snapshot { source_id: String, at_ms: u64, section: ReportSectionOutput },
+    Snapshot {
+        source_id: String,
+        at_ms: u64,
+        section: ReportSectionOutput,
+    },
+    /// 需要立即分发给所有已注册 `ReportChannel` 的即时通知（如策略启停、建平仓归因、
+    /// 风控强平告警等），不参与覆盖去重，也不等待定期报告周期。
+    Notification {
+        source_id: String,
+        at_ms: u64,
+        section: ReportSectionOutput,
+    },
 }
 
 impl ReportEvent {
@@ -15,7 +26,26 @@ impl ReportEvent {
         Self::Snapshot {
             source_id: source_id.into(),
             at_ms: crate::market_data::now_ms(),
-            section: ReportSectionOutput { title: title.into(), body },
+            section: ReportSectionOutput {
+                title: title.into(),
+                body,
+            },
+        }
+    }
+
+    /// 以当前时间构造一条即时通知事件，`ReportTracker` 收到后立即向所有渠道发送。
+    pub fn notification(
+        source_id: impl Into<String>,
+        title: impl Into<String>,
+        body: impl Into<String>,
+    ) -> Self {
+        Self::Notification {
+            source_id: source_id.into(),
+            at_ms: crate::market_data::now_ms(),
+            section: ReportSectionOutput {
+                title: title.into(),
+                body: body.into(),
+            },
         }
     }
 }

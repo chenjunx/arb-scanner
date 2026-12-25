@@ -11,6 +11,7 @@ from .execution import ShadowDriver
 from .gates import HOUR_MS, run_full_market_scan
 from .guardian import accrue_shadow_funding_for_position, evaluate_position_exit
 from .ledger import PairPosition, StrategyLedger, format_utc_ts
+from .notifier import StrategyNotifier
 from .scanner import format_scan_report, should_use_fast_scan_interval
 
 
@@ -101,6 +102,7 @@ class FundingArbShadowStrategy:
         config: StrategyConfig,
         ledger: StrategyLedger,
         *,
+        notifier: StrategyNotifier | None = None,
         once: bool = False,
         normal_scan_sec: int = 60,
         fast_scan_sec: int = 10,
@@ -109,6 +111,7 @@ class FundingArbShadowStrategy:
     ) -> None:
         self.config = config
         self.ledger = ledger
+        self.notifier = notifier if notifier is not None else StrategyNotifier(config.notifications)
         self.driver = ShadowDriver(config, ledger)
         self.name = f"{config.strategy_id}_shadow"
         self.once = once
@@ -117,9 +120,13 @@ class FundingArbShadowStrategy:
         self.guardian_interval_ms = max(1, guardian_interval_sec) * 1000
         self.funding_poll_ms = max(1, funding_poll_sec) * 1000
 
+        self._started_at_ms: int = 0
         self._last_scan_ms: int = 0
         self._last_guardian_ms: int = 0
         self._last_funding_poll_ms: int = 0
+        self._last_status_notify_ms: int = 0
+        self._kill_switch_notified: bool = False
+        self.scan_count: int = 0
         self.opened_positions: list[PairPosition] = []
         self.closed_positions: list[PairPosition] = []
 
@@ -129,12 +136,15 @@ class FundingArbShadowStrategy:
 
     def init(self, ctx: Any) -> None:
         now_ms = int(ctx.now_ms())
+        self._started_at_ms = now_ms
+        self._last_status_notify_ms = now_ms
         recovered = self.ledger.list_active_positions()
         print(
             f"[Shadow 启动] Redis 命名空间={self.ledger.namespace} | "
             f"恢复活跃虚拟持仓={len(recovered)}/{self.config.capital.max_positions}",
             flush=True,
         )
+        self.notifier.notify_startup(ctx, self.config, self.ledger, mode="SHADOW", now_ms=now_ms)
         # 启动首拍：先对恢复的活跃持仓跑一次资金费补记与风控退出检查，再扫描新机会
         self._run_guardian_tick(ctx, now_ms, force_funding_poll=True)
         self._run_scan_and_open_tick(ctx, now_ms)
@@ -161,8 +171,36 @@ class FundingArbShadowStrategy:
             self._run_scan_and_open_tick(ctx, now_ms)
             did_work = True
 
+        status_interval_min = self.config.notifications.status_report_interval_minutes
+        if status_interval_min > 0:
+            status_interval_ms = status_interval_min * 60_000
+            if now_ms - self._last_status_notify_ms >= status_interval_ms:
+                self._last_status_notify_ms = now_ms
+                self.notifier.notify_periodic_status(
+                    ctx,
+                    self.config,
+                    self.ledger,
+                    mode="SHADOW",
+                    now_ms=now_ms,
+                    started_at_ms=self._started_at_ms,
+                    scan_count=self.scan_count,
+                    kill_switch_active=self._kill_switch_active(),
+                )
+
         if did_work:
             self._publish_summary(ctx, now_ms)
+
+    def on_stop(self, ctx: Any) -> None:
+        now_ms = int(ctx.now_ms())
+        self.notifier.notify_shutdown(
+            ctx,
+            self.config,
+            self.ledger,
+            mode="SHADOW",
+            now_ms=now_ms,
+            started_at_ms=self._started_at_ms or None,
+            scan_count=self.scan_count,
+        )
 
     def _run_guardian_tick(self, ctx: Any, now_ms: int, *, force_funding_poll: bool) -> None:
         self._last_guardian_ms = now_ms
@@ -183,6 +221,8 @@ class FundingArbShadowStrategy:
                         f"该仓累计净租金=${pos.realized_funding_usd:+.4f}",
                         flush=True,
                     )
+                if flows:
+                    self.notifier.notify_funding_settled(ctx, pos, flows, now_ms=now_ms)
 
         for pos in active_list:
             decision = evaluate_position_exit(ctx, pos, self.ledger, self.config, now_ms)
@@ -205,6 +245,14 @@ class FundingArbShadowStrategy:
                         f"四笔手续费=-${closed.realized_fee_usd:.4f})",
                         flush=True,
                     )
+                    self.notifier.notify_position_closed(
+                        ctx,
+                        self.config,
+                        self.ledger,
+                        closed,
+                        hours_held=decision.hours_held,
+                        now_ms=now_ms,
+                    )
 
     def _run_scan_and_open_tick(self, ctx: Any, now_ms: int) -> None:
         self._last_scan_ms = now_ms
@@ -213,7 +261,33 @@ class FundingArbShadowStrategy:
                 f"[Shadow Kill-Switch] 检测到 {self.config.breakers.kill_switch_file}，暂停新开模拟仓位（存量仓位继续守护）",
                 flush=True,
             )
+            if not self._kill_switch_notified:
+                self._kill_switch_notified = True
+                self.notifier.notify_alert(
+                    ctx,
+                    "检测到 Kill-Switch 文件，已暂停新开仓",
+                    [
+                        f"文件路径: {self.config.breakers.kill_switch_file}",
+                        "在途活跃持仓仍继续正常执行计租与退出守护，删除该文件即可恢复开新仓",
+                    ],
+                    mode="SHADOW",
+                    dedup_key="shadow_kill_switch_on",
+                    cooldown_ms=60_000,
+                    now_ms=now_ms,
+                )
             return
+
+        if self._kill_switch_notified:
+            self._kill_switch_notified = False
+            self.notifier.notify_alert(
+                ctx,
+                "Kill-Switch 文件已移除，恢复扫描建仓",
+                [f"文件路径: {self.config.breakers.kill_switch_file}"],
+                mode="SHADOW",
+                dedup_key="shadow_kill_switch_off",
+                cooldown_ms=10_000,
+                now_ms=now_ms,
+            )
 
         active_list = self.ledger.list_active_positions()
         occupied = len(active_list)
@@ -223,6 +297,7 @@ class FundingArbShadowStrategy:
         active_coins = {p.canonical_coin for p in active_list}
         cooldown_coins = self.ledger.active_cooldown_coins(now_ms)
 
+        self.scan_count += 1
         report = run_full_market_scan(
             ctx,
             self.config,
@@ -231,6 +306,21 @@ class FundingArbShadowStrategy:
             occupied_slots=occupied,
         )
         print(format_scan_report(report, self.config), flush=True)
+
+        if len(report.stats.venue_errors) >= len(self.config.enabled_venues):
+            err_lines = [
+                f"{display_exchange_name(v)}: {msg[:120]}"
+                for v, msg in report.stats.venue_errors.items()
+            ]
+            self.notifier.notify_alert(
+                ctx,
+                "全市场扫描所有交易所行情拉取均失败",
+                err_lines,
+                mode="SHADOW",
+                dedup_key="all_venues_scan_failed",
+                cooldown_ms=1_800_000,
+                now_ms=now_ms,
+            )
 
         for cand in report.selected_candidates:
             opened = self.driver.open_pair(ctx, cand, int(ctx.now_ms()))
@@ -244,6 +334,14 @@ class FundingArbShadowStrategy:
                     f"数量={opened.qty_long_native} @ {opened.entry_price_coin_long:.8f} | "
                     f"进场基差={opened.entry_spread_pct:+.3f}% | 开仓手续费=${opened.entry_fee_usd:.4f}",
                     flush=True,
+                )
+                self.notifier.notify_position_opened(
+                    ctx,
+                    self.config,
+                    self.ledger,
+                    opened,
+                    cand=cand,
+                    now_ms=opened.entry_time_ms,
                 )
 
     def _publish_summary(self, ctx: Any, now_ms: int) -> None:

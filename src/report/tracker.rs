@@ -2,8 +2,9 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use futures_util::StreamExt;
+use futures_util::{FutureExt, StreamExt};
 use log::warn;
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::market_data::now_ms;
@@ -14,34 +15,55 @@ use super::event::ReportEvent;
 use super::section::ReportSection;
 use super::types::{Report, ReportSectionOutput};
 
-/// 独立常驻进程：定期把所有注册的 `ReportSection` 汇总成一份 `Report`，依次
-/// 分发给所有注册的 `ReportChannel`。结构上仿照 `accounting::FundingFeeTracker`
-/// ——`tokio::time::interval` 循环 + `spawn()`。某个 channel 发送失败只记录
-/// 警告并继续尝试其它 channel，不影响下一轮报告生成。
-///
-/// 调用 [`Self::with_bus`] 后还会订阅 `Topic::report()`：各策略发布的状态快照
-/// 按 `source_id` 只保留最新一份，每次出报告时跟在各 section 后面输出。
+/// 独立常驻服务：
+/// 1. 定期（当 `interval` 为 `Some` 时）把所有注册的 `ReportSection` 与策略 `Snapshot`
+///    汇总成一份 `Report`，依次分发给所有注册的 `ReportChannel`；
+/// 2. 订阅 `Topic::report()` 时，收到 `ReportEvent::Notification` 立即异步分发给所有
+///    `ReportChannel`，并在收到退出信号时把缓冲区中剩余即时通知全部排空后再退出。
 pub struct ReportTracker {
     core: Core,
     events: Option<BoxTopicStream<ReportEvent>>,
 }
 
-/// 出报告需要的部分，单独拆出来是因为订阅流不是 `Sync`，而 `&self` 要跨 await 使用。
 struct Core {
     sections: Vec<Arc<dyn ReportSection>>,
     channels: Vec<Arc<dyn ReportChannel>>,
-    interval: Duration,
+    interval: Option<Duration>,
 }
 
 /// 某个策略最新一份快照：`(发布时间, 内容)`。
 type Snapshots = BTreeMap<String, (u64, ReportSectionOutput)>;
 
 impl ReportTracker {
-    pub fn new(sections: Vec<Arc<dyn ReportSection>>, channels: Vec<Arc<dyn ReportChannel>>, interval: Duration) -> Self {
-        Self { core: Core { sections, channels, interval }, events: None }
+    pub fn new(
+        sections: Vec<Arc<dyn ReportSection>>,
+        channels: Vec<Arc<dyn ReportChannel>>,
+        interval: Duration,
+    ) -> Self {
+        let periodic = (!interval.is_zero()).then_some(interval);
+        Self {
+            core: Core {
+                sections,
+                channels,
+                interval: periodic,
+            },
+            events: None,
+        }
     }
 
-    /// 订阅 `Topic::report()` 接收策略快照。订阅在这里同步完成：总线对没有订阅者
+    /// 构造仅处理 `ReportEvent::Notification` 即时通知的追踪器（不触发定期汇总定时器）。
+    pub fn instant_only(channels: Vec<Arc<dyn ReportChannel>>) -> Self {
+        Self {
+            core: Core {
+                sections: Vec::new(),
+                channels,
+                interval: None,
+            },
+            events: None,
+        }
+    }
+
+    /// 订阅 `Topic::report()` 接收策略快照与即时通知。订阅在这里同步完成：总线对没有订阅者
     /// 的消息直接丢弃，所以必须在策略开始发布之前调用。
     pub fn with_bus(mut self, bus: &TopicBus) -> Self {
         self.events = Some(bus.subscribe(Topic::report()));
@@ -49,10 +71,18 @@ impl ReportTracker {
     }
 
     pub fn spawn(self) -> JoinHandle<()> {
+        let (_tx, rx) = watch::channel(false);
+        self.spawn_with_shutdown(rx)
+    }
+
+    /// 启动后台任务，并在 `shutdown_rx` 变为 `true` 时排空队列中所有已发布的即时通知后优雅退出。
+    pub fn spawn_with_shutdown(self, mut shutdown_rx: watch::Receiver<bool>) -> JoinHandle<()> {
         let ReportTracker { core, mut events } = self;
         tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(core.interval);
+            let mut ticker = core.interval.map(tokio::time::interval);
             let mut snapshots = Snapshots::new();
+            let mut shutdown_closed = false;
+
             loop {
                 tokio::select! {
                     biased;
@@ -60,17 +90,68 @@ impl ReportTracker {
                         Some(ReportEvent::Snapshot { source_id, at_ms, section }) => {
                             snapshots.insert(source_id, (at_ms, section));
                         }
-                        None => events = None,
+                        Some(ReportEvent::Notification { source_id, at_ms, section }) => {
+                            core.dispatch_notification(&source_id, at_ms, &section).await;
+                        }
+                        None => {
+                            events = None;
+                            if ticker.is_none() {
+                                break;
+                            }
+                        }
                     },
-                    _ = ticker.tick() => core.generate_and_dispatch(&snapshots).await,
+                    res = shutdown_rx.changed(), if !shutdown_closed => {
+                        match res {
+                            Ok(()) if *shutdown_rx.borrow_and_update() => {
+                                drain_pending_events(&core, &mut events, &mut snapshots).await;
+                                break;
+                            }
+                            Ok(()) => {}
+                            Err(_) => shutdown_closed = true,
+                        }
+                    },
+                    _ = next_tick(&mut ticker) => core.generate_and_dispatch(&snapshots).await,
                 }
             }
         })
     }
+}
 
+async fn drain_pending_events(
+    core: &Core,
+    events: &mut Option<BoxTopicStream<ReportEvent>>,
+    snapshots: &mut Snapshots,
+) {
+    let Some(stream) = events.as_mut() else {
+        return;
+    };
+    while let Some(item) = stream.next().now_or_never() {
+        match item {
+            Some((_, ReportEvent::Snapshot { source_id, at_ms, section })) => {
+                snapshots.insert(source_id, (at_ms, section));
+            }
+            Some((_, ReportEvent::Notification { source_id, at_ms, section })) => {
+                core.dispatch_notification(&source_id, at_ms, &section).await;
+            }
+            None => break,
+        }
+    }
 }
 
 impl Core {
+    async fn dispatch_notification(
+        &self,
+        source_id: &str,
+        at_ms: u64,
+        section: &ReportSectionOutput,
+    ) {
+        for channel in &self.channels {
+            if let Err(err) = channel.send_notification(source_id, at_ms, section).await {
+                warn!("report: channel failed to send notification ({source_id}): {err:#}");
+            }
+        }
+    }
+
     async fn generate_and_dispatch(&self, snapshots: &Snapshots) {
         let report = self.generate(snapshots);
         for channel in &self.channels {
@@ -85,9 +166,15 @@ impl Core {
         let mut sections: Vec<ReportSectionOutput> = self
             .sections
             .iter()
-            .map(|s| ReportSectionOutput { title: s.title().to_string(), body: s.render() })
+            .map(|s| ReportSectionOutput {
+                title: s.title().to_string(),
+                body: s.render(),
+            })
             .collect();
-        let stale_after_ms = self.interval.as_millis() as u64 * 2;
+        let stale_after_ms = self
+            .interval
+            .map(|iv| iv.as_millis() as u64 * 2)
+            .unwrap_or(u64::MAX);
         for (at_ms, section) in snapshots.values() {
             let age_ms = now.saturating_sub(*at_ms);
             let stale = if age_ms > stale_after_ms { " [过期]" } else { "" };
@@ -96,12 +183,13 @@ impl Core {
                 body: section.body.clone(),
             });
         }
-        Report { generated_at_ms: now, sections }
+        Report {
+            generated_at_ms: now,
+            sections,
+        }
     }
 }
 
-/// 下一条策略事件；没订阅(`None` 流)时永远 pending，让 `select!` 只等定时器。
-/// 订阅流结束(总线已 drop)返回 `None`。
 async fn next_event(events: &mut Option<BoxTopicStream<ReportEvent>>) -> Option<ReportEvent> {
     match events {
         Some(stream) => stream.next().await.map(|(_, event)| event),
@@ -109,10 +197,19 @@ async fn next_event(events: &mut Option<BoxTopicStream<ReportEvent>>) -> Option<
     }
 }
 
+async fn next_tick(ticker: &mut Option<tokio::time::Interval>) {
+    match ticker {
+        Some(t) => {
+            t.tick().await;
+        }
+        None => std::future::pending().await,
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use async_trait::async_trait;
 
@@ -144,8 +241,15 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn spawn_ticks_and_dispatches_to_channel() {
-        let channel = Arc::new(CountingChannel { calls: AtomicUsize::new(0), last_report_sections: Mutex::new(0) });
-        let tracker = ReportTracker::new(vec![Arc::new(FixedSection)], vec![channel.clone()], Duration::from_secs(10));
+        let channel = Arc::new(CountingChannel {
+            calls: AtomicUsize::new(0),
+            last_report_sections: Mutex::new(0),
+        });
+        let tracker = ReportTracker::new(
+            vec![Arc::new(FixedSection)],
+            vec![channel.clone()],
+            Duration::from_secs(10),
+        );
         let handle = tracker.spawn();
 
         tokio::time::advance(Duration::from_secs(10)).await;
@@ -168,7 +272,10 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn one_failing_channel_does_not_block_others() {
-        let ok_channel = Arc::new(CountingChannel { calls: AtomicUsize::new(0), last_report_sections: Mutex::new(0) });
+        let ok_channel = Arc::new(CountingChannel {
+            calls: AtomicUsize::new(0),
+            last_report_sections: Mutex::new(0),
+        });
         let tracker = ReportTracker::new(
             vec![Arc::new(FixedSection)],
             vec![Arc::new(FailingChannel), ok_channel.clone()],
@@ -183,9 +290,18 @@ mod tests {
         handle.abort();
     }
 
-    /// 记录收到的每份报告。
     struct RecordingChannel {
         reports: Mutex<Vec<Report>>,
+        notifications: Mutex<Vec<(String, String, String)>>,
+    }
+
+    impl RecordingChannel {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                reports: Mutex::new(Vec::new()),
+                notifications: Mutex::new(Vec::new()),
+            })
+        }
     }
 
     #[async_trait]
@@ -197,13 +313,30 @@ mod tests {
             });
             Ok(())
         }
+
+        async fn send_notification(
+            &self,
+            source_id: &str,
+            _at_ms: u64,
+            section: &ReportSectionOutput,
+        ) -> anyhow::Result<()> {
+            self.notifications.lock().unwrap().push((
+                source_id.to_string(),
+                section.title.clone(),
+                section.body.clone(),
+            ));
+            Ok(())
+        }
     }
 
     fn snapshot(id: &str, at_ms: u64, body: &str) -> ReportEvent {
         ReportEvent::Snapshot {
             source_id: id.to_string(),
             at_ms,
-            section: ReportSectionOutput { title: id.to_string(), body: body.to_string() },
+            section: ReportSectionOutput {
+                title: id.to_string(),
+                body: body.to_string(),
+            },
         }
     }
 
@@ -220,10 +353,14 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn snapshots_keep_only_latest_per_strategy() {
         let bus = TopicBus::new();
-        let channel = Arc::new(RecordingChannel { reports: Mutex::new(Vec::new()) });
-        let handle = ReportTracker::new(vec![Arc::new(FixedSection)], vec![channel.clone()], Duration::from_secs(10))
-            .with_bus(&bus)
-            .spawn();
+        let channel = RecordingChannel::new();
+        let handle = ReportTracker::new(
+            vec![Arc::new(FixedSection)],
+            vec![channel.clone()],
+            Duration::from_secs(10),
+        )
+        .with_bus(&bus)
+        .spawn();
 
         let now = now_ms();
         bus.publish(Topic::report(), snapshot("s1", now, "old"));
@@ -242,11 +379,38 @@ mod tests {
         handle.abort();
     }
 
+    #[tokio::test]
+    async fn instant_notifications_dispatch_immediately_and_drain_on_shutdown() {
+        let bus = TopicBus::new();
+        let channel = RecordingChannel::new();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let handle = ReportTracker::instant_only(vec![channel.clone()])
+            .with_bus(&bus)
+            .spawn_with_shutdown(shutdown_rx);
+
+        bus.publish(Topic::report(), ReportEvent::notification("strat", "start", "online"));
+        bus.publish(Topic::report(), ReportEvent::notification("strat", "stop", "offline"));
+        shutdown_tx.send_replace(true);
+        handle.await.unwrap();
+
+        let got = channel.notifications.lock().unwrap();
+        assert_eq!(
+            *got,
+            vec![
+                ("strat".to_string(), "start".to_string(), "online".to_string()),
+                ("strat".to_string(), "stop".to_string(), "offline".to_string()),
+            ]
+        );
+        assert!(channel.reports.lock().unwrap().is_empty());
+    }
+
     #[tokio::test(start_paused = true)]
     async fn stale_snapshot_is_marked() {
         let bus = TopicBus::new();
-        let channel = Arc::new(RecordingChannel { reports: Mutex::new(Vec::new()) });
-        let handle = ReportTracker::new(vec![], vec![channel.clone()], Duration::from_secs(10)).with_bus(&bus).spawn();
+        let channel = RecordingChannel::new();
+        let handle = ReportTracker::new(vec![], vec![channel.clone()], Duration::from_secs(10))
+            .with_bus(&bus)
+            .spawn();
 
         bus.publish(Topic::report(), snapshot("s1", 0, "ancient"));
         tick(10).await;
@@ -260,8 +424,13 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn without_bus_no_strategy_sections() {
         let bus = TopicBus::new();
-        let channel = Arc::new(RecordingChannel { reports: Mutex::new(Vec::new()) });
-        let handle = ReportTracker::new(vec![Arc::new(FixedSection)], vec![channel.clone()], Duration::from_secs(10)).spawn();
+        let channel = RecordingChannel::new();
+        let handle = ReportTracker::new(
+            vec![Arc::new(FixedSection)],
+            vec![channel.clone()],
+            Duration::from_secs(10),
+        )
+        .spawn();
 
         bus.publish(Topic::report(), snapshot("s1", now_ms(), "ignored"));
         tick(10).await;

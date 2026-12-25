@@ -122,6 +122,16 @@ class CircuitBreakersConfig:
 
 
 @dataclass(frozen=True)
+class NotificationsConfig:
+    enabled: bool = True
+    notify_on_start_stop: bool = True
+    notify_on_open_close: bool = True
+    notify_on_funding: bool = False
+    notify_on_error: bool = True
+    status_report_interval_minutes: int = 240
+
+
+@dataclass(frozen=True)
 class StrategyConfig:
     strategy_id: str = "funding_arb_prod_v2c_smallcap"
     enabled_venues: tuple[str, ...] = (
@@ -138,6 +148,7 @@ class StrategyConfig:
     execution: ExecutionConfig = field(default_factory=ExecutionConfig)
     risk: RiskExitConfig = field(default_factory=RiskExitConfig)
     breakers: CircuitBreakersConfig = field(default_factory=CircuitBreakersConfig)
+    notifications: NotificationsConfig = field(default_factory=NotificationsConfig)
 
     def strategy_redis_namespace(self, mode: str) -> str:
         clean_mode = mode.strip().lower()
@@ -242,6 +253,19 @@ def load_strategy_config(path: str | Path) -> StrategyConfig:
         kill_switch_file=str(cb_sec.get("kill_switch_file", "logs/funding_arb_v2c.kill")).strip(),
     )
 
+    notif_sec = data.get("notifications") or {}
+    status_interval_min = int(notif_sec.get("status_report_interval_minutes", 240))
+    if status_interval_min < 0:
+        raise ValueError("notifications.status_report_interval_minutes must be >= 0")
+    notifications = NotificationsConfig(
+        enabled=bool(notif_sec.get("enabled", True)),
+        notify_on_start_stop=bool(notif_sec.get("notify_on_start_stop", True)),
+        notify_on_open_close=bool(notif_sec.get("notify_on_open_close", True)),
+        notify_on_funding=bool(notif_sec.get("notify_on_funding", False)),
+        notify_on_error=bool(notif_sec.get("notify_on_error", True)),
+        status_report_interval_minutes=status_interval_min,
+    )
+
     return StrategyConfig(
         strategy_id=str(strat_sec.get("id", "funding_arb_prod_v2c_smallcap")).strip(),
         enabled_venues=tuple(seen_venues),
@@ -253,4 +277,5 @@ def load_strategy_config(path: str | Path) -> StrategyConfig:
         execution=execution,
         risk=risk,
         breakers=breakers,
+        notifications=notifications,
     )
